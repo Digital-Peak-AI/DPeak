@@ -12,6 +12,7 @@
 #include <cstdint>
 
 #include <cuda_bf16.h>
+#include <cuda_fp16.h>
 #include <cuda_runtime.h>
 
 namespace ncx::c2 {
@@ -34,8 +35,9 @@ int layout_for(int code);                                    // L_Q6_K for Q6_K,
 size_t layout_bytes(int layout, int64_t N, int64_t K);       // bytes of [N, K] on the card
 // GGUF bytes src -> layout_for(code) in dst (both on the card, not the same buffer); a copy for every format but Q6_K
 void launch_relayout(int code, const uint8_t* src, uint8_t* dst, int64_t N, int64_t K, cudaStream_t st);
-// L_Q6_K -> BF16, the same bits as ncx::launch_decode_bf16 on the GGUF bytes (long passes decode the matrix)
+// L_Q6_K -> BF16 / FP16, the same bits as ncx::launch_decode_bf16 on the GGUF bytes (long passes decode the matrix)
 void launch_layout_decode_bf16(const uint8_t* src, int64_t N, int64_t K, __nv_bfloat16* out, cudaStream_t st);
+void launch_layout_decode_h(const uint8_t* src, int64_t N, int64_t K, __half* out, cudaStream_t st);
 
 // ---- products, 1 <= M <= 8 rows ----
 struct Mat {

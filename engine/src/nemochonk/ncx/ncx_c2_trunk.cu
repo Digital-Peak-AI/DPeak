@@ -29,7 +29,9 @@ namespace {
 // 16 bytes per lane, ld.global.cs: 430 GB/s on output.weight, 423 with ld.global.nc (RTX 5060)
 // volatile: without it the compiler takes these lines for plain arithmetic and may move one above the test that says whether the row exists, so that the
 // card reads past the end of the matrix
-#ifndef NCX_C2_LD
+#if defined(STRATA_USE_HIP)
+#define NCX_C2_LD 0  // HIP: portable __ldg (no PTX ld.global.cs)
+#elif !defined(NCX_C2_LD)
 #define NCX_C2_LD 1  // 0: ld.global.nc, 1: ld.global.cs
 #endif
 __device__ __forceinline__ uint4 ldw16(const uint8_t* p) {
@@ -320,6 +322,14 @@ enum : int { T_S3 = 0, T_X3 = 8192, T_ONE = T_X3 + 4096, T_S2 = T_ONE + 4096, T_
 __device__ __align__(16) uint32_t g_tab[T_WORDS];
 __device__ __forceinline__ uint32_t look(const uint32_t* tb, int o, uint32_t at) { return *reinterpret_cast<const uint32_t*>(reinterpret_cast<const uint8_t*>(tb + o) + at); }  // at: 4 x the index
 
+#if defined(STRATA_USE_HIP)
+__device__ __forceinline__ uint32_t lds4(const uint8_t* p) {
+    using u32_a2_t = uint32_t __attribute__((aligned(2), may_alias));
+    return *reinterpret_cast<const u32_a2_t*>(p);
+}
+__device__ __forceinline__ uint32_t lds2(const uint8_t* p) { return static_cast<uint32_t>(__ldg(reinterpret_cast<const uint16_t*>(p))); }
+__device__ __forceinline__ uint32_t lds1(const uint8_t* p) { return static_cast<uint32_t>(__ldg(p)); }
+#else
 __device__ __forceinline__ uint32_t lds4(const uint8_t* p) {
     uint32_t z;
     asm volatile("ld.global.cs.u32 %0,[%1];" : "=r"(z) : "l"(p));
@@ -335,6 +345,7 @@ __device__ __forceinline__ uint32_t lds1(const uint8_t* p) {
     asm volatile("ld.global.cs.u8 %0,[%1];" : "=r"(z) : "l"(p));
     return z;
 }
+#endif
 __device__ uint32_t nibbles(const uint8_t (&v)[8]) {
     uint32_t n = 0;
     for (int i = 0; i < 8; ++i) n |= (uint32_t)v[i] << (4 * i);
@@ -766,9 +777,13 @@ struct SameLayout {
     int* taken;  // in shared memory: groups given out so far
     // Read again for each format: what depends on it is then computed by the format that uses it, not ahead for all of them (they would fill the registers)
     __device__ __forceinline__ int lane() const {
+#if defined(STRATA_USE_HIP)
+        return (int)(threadIdx.x & 31);
+#else
         int l;
         asm volatile("mov.u32 %0, %%laneid;" : "=r"(l));
         return l & 31;
+#endif
     }
     __device__ __forceinline__ bool next(Spot& s, size_t rb) const {
         bool past = true;
@@ -1144,14 +1159,15 @@ __global__ void k_layout(const uint8_t* __restrict__ src, uint8_t* __restrict__ 
 }
 
 // One warp per block of 256 weights, 8 values per lane; the products are those of iq_sb_dec_dev
-__global__ void k_layout_decode(const uint8_t* __restrict__ src, int64_t n, int K, __nv_bfloat16* __restrict__ out) {
+template <class Out>
+__global__ void k_layout_decode(const uint8_t* __restrict__ src, int64_t n, int K, Out* __restrict__ out) {
     ncpdl::trigger();
     ncpdl::wait();
     const int nsb = K >> 8, lane = threadIdx.x & 31;
     const int64_t i = (int64_t)blockIdx.x * 8 + (threadIdx.x >> 5);
     if (i >= n) return;
     const int sb = (int)(i % nsb), ib = lane >> 2, t0 = (lane & 3) * 8;
-    __nv_bfloat16* dst = out + (size_t)i * 256 + lane * 8;
+    Out* dst = out + (size_t)i * 256 + lane * 8;
     const uint8_t* p = src + (size_t)(i / nsb) * Q6KL::row_bytes(K);
     const uint8_t* q = p + sb * 192;
     const float d = half_lo(ldw2(p + nsb * 208 + sb * 2));
@@ -1161,7 +1177,11 @@ __global__ void k_layout_decode(const uint8_t* __restrict__ src, int64_t n, int 
     for (int k = 0; k < 8; ++k) {
         const uint32_t bk = (k < 4 ? b.x : b.y) >> (8 * (k & 3)), hk = (k < 4 ? h.x : h.y) >> (8 * (k & 3));
         const uint32_t v = ((ib & 2) ? (bk >> 4) & 15u : bk & 15u) | (((hk >> (2 * (ib & 3))) & 3u) << 4);
-        dst[k] = __float2bfloat16_rn(d * sc * (float)((int)v - 32));
+        const float val = d * sc * (float)((int)v - 32);
+        if constexpr (sizeof(Out) == 2) {
+            if constexpr (std::is_same_v<Out, __half>) dst[k] = __float2half_rn(val);
+            else dst[k] = __float2bfloat16_rn(val);
+        }
     }
 }
 
@@ -1530,7 +1550,11 @@ void launch_relayout(int code, const uint8_t* src, uint8_t* dst, int64_t N, int6
 }
 void launch_layout_decode_bf16(const uint8_t* src, int64_t N, int64_t K, __nv_bfloat16* out, cudaStream_t st) {
     const int64_t n = N * (K >> 8);
-    ncpdl::launch(k_layout_decode, dim3((unsigned)((n + 7) / 8)), dim3(256), 0, st, src, n, (int)K, out);
+    ncpdl::launch(k_layout_decode<__nv_bfloat16>, dim3((unsigned)((n + 7) / 8)), dim3(256), 0, st, src, n, (int)K, out);
+}
+void launch_layout_decode_h(const uint8_t* src, int64_t N, int64_t K, __half* out, cudaStream_t st) {
+    const int64_t n = N * (K >> 8);
+    ncpdl::launch(k_layout_decode<__half>, dim3((unsigned)((n + 7) / 8)), dim3(256), 0, st, src, n, (int)K, out);
 }
 
 void launch_quant(const Act& x, int M, int K, const Quant& to, cudaStream_t st) {

@@ -6,7 +6,7 @@
 #include <cstdint>
 #include <cstring>
 
-#if defined(__CUDACC__) || defined(STRATA_USE_HIP)
+#if defined(__CUDACC__) || defined(__HIPCC__)
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
@@ -45,7 +45,7 @@ enum : int {
     DC_Q6_K         = 50,  // 256 elems, 210 B (GGUF 14)
 };
 
-#if defined(__CUDACC__) || defined(STRATA_USE_HIP)
+#if defined(__CUDACC__) || defined(__HIPCC__)
 #define NCX_HD_INLINE __host__ __device__ __forceinline__
 #else
 #define NCX_HD_INLINE inline
@@ -97,7 +97,7 @@ namespace iqtab {
 #include "strata/quant/strata-quant-common.h"
 }  // namespace iqtab
 
-#if defined(__CUDACC__) || defined(STRATA_USE_HIP)
+#if defined(__CUDACC__) || defined(__HIPCC__)
 
 __device__ __forceinline__ uint16_t iq_rd16(const uint8_t* p) {
     return static_cast<uint16_t>(p[0]) | (static_cast<uint16_t>(p[1]) << 8);

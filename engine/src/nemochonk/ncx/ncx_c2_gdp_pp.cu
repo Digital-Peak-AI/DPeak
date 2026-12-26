@@ -23,6 +23,15 @@
 // Copyright (c) 2026 Niko1221 and the Strata contributors, SPDX-License-Identifier: MIT.
 #include "ncx_c2_gdp_pp.hpp"
 
+#if defined(STRATA_USE_HIP)
+namespace ncx::c2 {
+bool gdp_pp_on() { return false; }
+void launch_gdp_prefill(const __nv_bfloat16*, __nv_bfloat16*, __nv_bfloat16*, __nv_bfloat16*,
+                        const __nv_bfloat16*, const float*, const float*, float*,
+                        const __nv_bfloat16*, __nv_bfloat16*, int, int, float, float, cudaStream_t) {}
+}  // namespace ncx::c2
+#else
+
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -681,3 +690,4 @@ void launch_gdp_prefill(const __nv_bfloat16* d_fused, __nv_bfloat16* q_conv, __n
 }
 
 }  // namespace ncx::c2
+#endif  // !STRATA_USE_HIP

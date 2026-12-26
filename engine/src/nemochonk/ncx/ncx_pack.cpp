@@ -165,11 +165,9 @@ int code_from_name(const std::string& n) {
     if (n == "IQ4_XS") return C_IQ4_XS;
     if (n == "Q4_K") return C_Q4_K;
     if (n == "Q8_0") return C_Q8_0;
-#if !defined(STRATA_USE_HIP)
     if (n == "Q2_K") return C_Q2_K;
     if (n == "Q5_K") return C_Q5_K;
     if (n == "Q6_K") return C_Q6_K;
-#endif
     return 0;
 }
 
@@ -207,10 +205,10 @@ uint64_t matrix_bytes(int code, uint64_t rows, uint64_t cols) {
         case C_R4_IQ3S_32: case C_R4_IQ3XXS_32: case C_R4_IQ2_32:
         case C_R4_IQ1_32:  case C_R4_IQ2_16:    case C_R4_IQ1_16:
             return n / 256 * 144;
+#endif
         case C_Q2_K:    return n / 256 * 84;
         case C_Q5_K:    return n / 256 * 176;
         case C_Q6_K:    return n / 256 * 210;
-#endif
         default: return 0;
     }
 }
@@ -587,11 +585,9 @@ static int gguf_type_to_ncx_code(uint32_t gt) {
         case 23: return C_IQ4_XS;
         case 29: return C_IQ1_M;
         case 30: return C_BF16;
-#if !defined(STRATA_USE_HIP)
         case 10: return C_Q2_K;
         case 13: return C_Q5_K;
         case 14: return C_Q6_K;
-#endif
         default: return 0;
     }
 }
@@ -610,11 +606,9 @@ static const char* ncx_code_name(int c) {
         case C_IQ3_XXS: return "IQ3_XXS";
         case C_IQ3_S: return "IQ3_S";
         case C_IQ4_XS: return "IQ4_XS";
-#if !defined(STRATA_USE_HIP)
         case C_Q2_K: return "Q2_K";
         case C_Q5_K: return "Q5_K";
         case C_Q6_K: return "Q6_K";
-#endif
         default: return "UNKNOWN";
     }
 }

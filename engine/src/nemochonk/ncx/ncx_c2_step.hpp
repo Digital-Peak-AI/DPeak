@@ -16,6 +16,7 @@
 #include <cuda_runtime.h>
 #include <cstdint>
 
+#include "../nc_kernels.cuh"
 #include "ncx_kernels.hpp"
 
 namespace ncx::c2 {
@@ -63,13 +64,13 @@ void launch_to_host(void* host, const void* dev, size_t bytes, cudaStream_t st);
 void to_host_preload();  // the driver would load the kernel at its first launch, and hold the copies back for that time too
 
 // ---- the rows of a DSA layer at the positions held by dev[row] ----
-void launch_dsa_append(const __nv_bfloat16* k, const __nv_bfloat16* v, const __nv_bfloat16* ik, __nv_bfloat16* kc, __nv_bfloat16* vc, __nv_bfloat16* ikc, const Dev* dev, int rows,
-                       cudaStream_t st);
+void launch_dsa_append(const __nv_bfloat16* k, const __nv_bfloat16* v, const __nv_bfloat16* ik, void* kc, void* vc, __nv_bfloat16* ikc, const Dev* dev, int rows,
+                       strata::nemochonk::NcKvType kv_type, cudaStream_t st);
 // scores: [rows][stride]
 void launch_dsa_scores(const __nv_bfloat16* q, const __nv_bfloat16* w, const __nv_bfloat16* ikc, float* scores, size_t stride, const Dev* dev, int heads, int rows, cudaStream_t st);
 void launch_dsa_topk(const float* scores, size_t stride, int32_t* out, const Dev* dev, int topk, int rows, cudaStream_t st);
 // sel: the topk chosen rows, or null = every row up to the position. Scratch per row: [16 * 32 * 256] and [16 * 32 * 2] floats.
-void launch_dsa_attention(const __nv_bfloat16* q, const __nv_bfloat16* kc, const __nv_bfloat16* vc, const int32_t* sel, int topk, __nv_bfloat16* out, float* part_o, float* part_ml,
-                          const Dev* dev, int rows, cudaStream_t st);
+void launch_dsa_attention(const __nv_bfloat16* q, const void* kc, const void* vc, const int32_t* sel, int topk, __nv_bfloat16* out, float* part_o, float* part_ml,
+                          const Dev* dev, int rows, strata::nemochonk::NcKvType kv_type, cudaStream_t st);
 
 }  // namespace ncx::c2

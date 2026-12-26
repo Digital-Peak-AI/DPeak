@@ -101,6 +101,35 @@ __global__ void k_dsa_append(const bf16* __restrict__ k, const bf16* __restrict_
     if (tid < 128) ikc[pos * 128 + tid] = ik[r * 128 + tid];
 }
 
+// Q8_0 KV append (34 B per 32 dims = 272 B per row, identical layout & rounding to nc_kernels.cu:k_kv_cache_append_q8_0)
+__global__ void k_dsa_append_q8_0(const bf16* __restrict__ k, const bf16* __restrict__ v, const bf16* __restrict__ ik, uint8_t* __restrict__ kc, uint8_t* __restrict__ vc, bf16* __restrict__ ikc,
+                                  const Dev* __restrict__ dev) {
+    ncpdl::wait();
+    const int tid = threadIdx.x, r = blockIdx.x;  // 256 = 8 warps x 32 lanes
+    const int blk = tid >> 5, lane = tid & 31;
+    const int64_t pos = dev[r].pos;
+    const int64_t src_idx = (int64_t)r * 256 + tid;
+    const int64_t dst_off = pos * 272 + blk * 34;
+
+    auto quant_one = [&](const bf16* src, uint8_t* cache) {
+        const float xf = __bfloat162float(src[src_idx]);
+        float amax = fabsf(xf);
+        #pragma unroll
+        for (int off = 16; off > 0; off >>= 1) amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, off));
+        const float d = amax * (1.0f / 127.0f);
+        const float id = (amax > 0.0f) ? (127.0f / amax) : 0.0f;
+        int q = __float2int_rn(xf * id);
+        q = max(-127, min(127, q));
+        uint8_t* dst = cache + dst_off;
+        if (lane == 0) *reinterpret_cast<uint16_t*>(dst) = __half_as_ushort(__float2half(d));
+        dst[2 + lane] = static_cast<uint8_t>(static_cast<int8_t>(q));
+    };
+
+    quant_one(k, kc);
+    quant_one(v, vc);
+    if (tid < 128) ikc[pos * 128 + tid] = ik[r * 128 + tid];
+}
+
 // k_dsa_indexer_scores_vec with a fixed number of blocks: each one goes through the keys by steps of gridDim.x * 8
 __global__ void __launch_bounds__(128, 8) k_dsa_scores(const bf16* __restrict__ q, const bf16* __restrict__ w, const bf16* __restrict__ ikc, float* __restrict__ scores, size_t stride,
                                                        const Dev* __restrict__ dev, int heads, float w_scale) {
@@ -374,6 +403,78 @@ __global__ void __launch_bounds__(512, 2) k_dsa_attn(const bf16* __restrict__ q,
     if (lane == 0) reinterpret_cast<float2*>(part_ml)[(int64_t)h * SPLITS + sp] = make_float2(m_max, l_sum);
 }
 
+// k_mqa_attn_mqa16<Q8_0>: 16 heads x 256, 272 B/row (17 uint4), identical dequantization to nc_kernels.cu
+__global__ void __launch_bounds__(512, 2) k_dsa_attn_q8_0(const bf16* __restrict__ q, const uint8_t* __restrict__ kc, const uint8_t* __restrict__ vc, const int32_t* __restrict__ sel, int topk,
+                                                          float* __restrict__ part_o, float* __restrict__ part_ml, const Dev* __restrict__ dev) {
+    ncpdl::wait();
+    const int sp = blockIdx.x, row = blockIdx.y, tid = threadIdx.x, h = tid >> 5, lane = tid & 31;
+    const int kv_len = sel ? topk : dev[row].kv_len;
+    q += (size_t)row * 4096;
+    if (sel) sel += (size_t)row * topk;
+    part_o += (size_t)row * (16 * SPLITS * 256);
+    part_ml += (size_t)row * (16 * SPLITS * 2);
+    const int chunk = (kv_len + SPLITS - 1) / SPLITS;
+    const int i0 = sp * chunk, i1 = min(i0 + chunk, kv_len);
+    __shared__ uint4 s_k[8][18];
+    __shared__ uint4 s_v[8][18];
+    const float scale = 1.0f / 16.0f;  // 1 / sqrt(256)
+    const uint4 qb = reinterpret_cast<const uint4*>(q + (int64_t)h * 256)[lane];
+    const float2 q01 = up2(qb.x), q23 = up2(qb.y), q45 = up2(qb.z), q67 = up2(qb.w);
+    const float q0 = q01.x * scale, q1 = q01.y * scale, q2 = q23.x * scale, q3 = q23.y * scale;
+    const float q4 = q45.x * scale, q5 = q45.y * scale, q6 = q67.x * scale, q7 = q67.y * scale;
+    float m_max = -FLT_MAX, l_sum = 0.0f;
+    float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f, a4 = 0.0f, a5 = 0.0f, a6 = 0.0f, a7 = 0.0f;
+    const int is_v = tid >> 8, ld_tk = (tid >> 5) & 7;
+    const int q8_blk = (lane >> 2) * 34;
+    const int q8_sub = 2 + ((lane & 3) << 3);
+    for (int base = i0; base < i1; base += 8) {
+        const int cnt = min(8, i1 - base);
+        if (ld_tk < cnt && lane < 17) {
+            const int p = sel ? sel[base + ld_tk] : base + ld_tk;
+            if (p >= 0) {
+                const uint4 r = reinterpret_cast<const uint4*>((is_v ? vc : kc) + (int64_t)p * 272)[lane];
+                if (is_v) s_v[ld_tk][lane] = r; else s_k[ld_tk][lane] = r;
+            }
+        }
+        __syncthreads();
+        #pragma unroll 1
+        for (int tk = 0; tk < cnt; ++tk) {
+            const int p = sel ? sel[base + tk] : base + tk;
+            if (p < 0) continue;
+            const uint8_t* kp = reinterpret_cast<const uint8_t*>(s_k[tk]) + q8_blk;
+            const float kd = __half2float(__ushort_as_half(*reinterpret_cast<const uint16_t*>(kp)));
+            const int8_t* kq = reinterpret_cast<const int8_t*>(kp + q8_sub);
+            float dot = (q0 * static_cast<float>(kq[0]) + q1 * static_cast<float>(kq[1])
+                       + q2 * static_cast<float>(kq[2]) + q3 * static_cast<float>(kq[3])
+                       + q4 * static_cast<float>(kq[4]) + q5 * static_cast<float>(kq[5])
+                       + q6 * static_cast<float>(kq[6]) + q7 * static_cast<float>(kq[7])) * kd;
+            const float qk = warp_sum(dot);
+            const float new_max = fmaxf(m_max, qk);
+            const float alpha = (m_max == -FLT_MAX) ? 0.0f : __expf(m_max - new_max);
+            const float pr = __expf(qk - new_max);
+            const uint8_t* vp = reinterpret_cast<const uint8_t*>(s_v[tk]) + q8_blk;
+            const float vd = __half2float(__ushort_as_half(*reinterpret_cast<const uint16_t*>(vp)));
+            const int8_t* vq = reinterpret_cast<const int8_t*>(vp + q8_sub);
+            const float pv = pr * vd;
+            a0 = fmaf(a0, alpha, pv * static_cast<float>(vq[0]));
+            a1 = fmaf(a1, alpha, pv * static_cast<float>(vq[1]));
+            a2 = fmaf(a2, alpha, pv * static_cast<float>(vq[2]));
+            a3 = fmaf(a3, alpha, pv * static_cast<float>(vq[3]));
+            a4 = fmaf(a4, alpha, pv * static_cast<float>(vq[4]));
+            a5 = fmaf(a5, alpha, pv * static_cast<float>(vq[5]));
+            a6 = fmaf(a6, alpha, pv * static_cast<float>(vq[6]));
+            a7 = fmaf(a7, alpha, pv * static_cast<float>(vq[7]));
+            l_sum = fmaf(l_sum, alpha, pr);
+            m_max = new_max;
+        }
+        __syncthreads();
+    }
+    float* po = part_o + ((int64_t)h * SPLITS + sp) * 256 + lane * 8;
+    reinterpret_cast<float4*>(po)[0] = make_float4(a0, a1, a2, a3);
+    reinterpret_cast<float4*>(po)[1] = make_float4(a4, a5, a6, a7);
+    if (lane == 0) reinterpret_cast<float2*>(part_ml)[(int64_t)h * SPLITS + sp] = make_float2(m_max, l_sum);
+}
+
 // k_mqa_attn_merge, one block per head and row
 __global__ void k_dsa_merge(const float* __restrict__ part_o, const float* __restrict__ part_ml, bf16* __restrict__ out) {
     ncpdl::wait();
@@ -420,8 +521,12 @@ void launch_publish(const int32_t* ids, const bf16* z, const Dev* dev, Pub* out,
 void launch_sum(const Src* src, const float* y, const float* y_host, const float* wts, bf16* out, int rows, cudaStream_t st) {
     ncpdl::launch(k_sum, dim3(rows), dim3(LATENT / 4), 0, st, src, y, y_host, wts, out);
 }
-void launch_dsa_append(const bf16* k, const bf16* v, const bf16* ik, bf16* kc, bf16* vc, bf16* ikc, const Dev* dev, int rows, cudaStream_t st) {
-    ncpdl::launch(k_dsa_append, dim3(rows), dim3(256), 0, st, k, v, ik, kc, vc, ikc, dev);
+void launch_dsa_append(const bf16* k, const bf16* v, const bf16* ik, void* kc, void* vc, bf16* ikc, const Dev* dev, int rows, strata::nemochonk::NcKvType kv_type, cudaStream_t st) {
+    if (kv_type == strata::nemochonk::NcKvType::Q8_0) {
+        ncpdl::launch(k_dsa_append_q8_0, dim3(rows), dim3(256), 0, st, k, v, ik, static_cast<uint8_t*>(kc), static_cast<uint8_t*>(vc), ikc, dev);
+    } else {
+        ncpdl::launch(k_dsa_append, dim3(rows), dim3(256), 0, st, k, v, ik, static_cast<bf16*>(kc), static_cast<bf16*>(vc), ikc, dev);
+    }
 }
 void launch_dsa_scores(const bf16* q, const bf16* w, const bf16* ikc, float* scores, size_t stride, const Dev* dev, int heads, int rows, cudaStream_t st) {
     ncpdl::launch(k_dsa_scores, dim3(480, rows), dim3(128), 0, st, q, w, ikc, scores, stride, dev, heads, 1.0f / sqrtf((float)(128 * heads)));
@@ -429,8 +534,12 @@ void launch_dsa_scores(const bf16* q, const bf16* w, const bf16* ikc, float* sco
 void launch_dsa_topk(const float* scores, size_t stride, int32_t* out, const Dev* dev, int topk, int rows, cudaStream_t st) {
     ncpdl::launch(k_dsa_topk, dim3(rows), dim3(256), 0, st, scores, stride, out, dev, topk);
 }
-void launch_dsa_attention(const bf16* q, const bf16* kc, const bf16* vc, const int32_t* sel, int topk, bf16* out, float* part_o, float* part_ml, const Dev* dev, int rows, cudaStream_t st) {
-    ncpdl::launch(k_dsa_attn, dim3(SPLITS, rows), dim3(512), 0, st, q, kc, vc, sel, topk, part_o, part_ml, dev);
+void launch_dsa_attention(const bf16* q, const void* kc, const void* vc, const int32_t* sel, int topk, bf16* out, float* part_o, float* part_ml, const Dev* dev, int rows, strata::nemochonk::NcKvType kv_type, cudaStream_t st) {
+    if (kv_type == strata::nemochonk::NcKvType::Q8_0) {
+        ncpdl::launch(k_dsa_attn_q8_0, dim3(SPLITS, rows), dim3(512), 0, st, q, static_cast<const uint8_t*>(kc), static_cast<const uint8_t*>(vc), sel, topk, part_o, part_ml, dev);
+    } else {
+        ncpdl::launch(k_dsa_attn, dim3(SPLITS, rows), dim3(512), 0, st, q, static_cast<const bf16*>(kc), static_cast<const bf16*>(vc), sel, topk, part_o, part_ml, dev);
+    }
     ncpdl::launch(k_dsa_merge, dim3(16, rows), dim3(256), 0, st, part_o, part_ml, out);
 }
 

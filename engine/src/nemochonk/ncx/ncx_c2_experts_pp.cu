@@ -10,6 +10,23 @@
 //  - Activations are read through the L1, in the order the products use them: the block keeps to 64 KB of shared memory to leave it the rest.
 #include "ncx_c2_experts_pp.hpp"
 
+#if defined(STRATA_USE_HIP)
+namespace ncx::c2 {
+bool xpp_on() { return false; }
+bool xpp_supported(int, int) { return false; }
+void launch_xpp_experts(const ExpDesc*, int, int, const int*, const int*, int, int, float, ExpertScratch&, cudaStream_t) {}
+size_t xpp_prep_bytes(int) { return 0; }
+XppPrep xpp_prep_at(void*, int, int) { return XppPrep{}; }
+void launch_xpp_prep(const XppPrep&, const int*, const int*, const __nv_bfloat16*, cudaStream_t) {}
+XppPrep xpp_turn_at(int8_t*, int, int, int) { return XppPrep{}; }
+int xpp_turns(int, size_t) { return 0; }
+void launch_xpp_sort(const XppPrep&, const int*, const int*, cudaStream_t) {}
+void launch_xpp_latents(const XppPrep&, const int*, const __nv_bfloat16*, cudaStream_t) {}
+void launch_xpp_pairs(const XppPrep&, const ExpDesc*, int, int, float, int8_t*, float*, cudaStream_t) {}
+void xpp_check_arithmetic(float, unsigned long long bad[2]) { bad[0] = bad[1] = 0; }
+}  // namespace ncx::c2
+#else
+
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
@@ -970,3 +987,4 @@ void launch_xpp_experts(const ExpDesc* tab, int c1, int c2, const int* d_ids, co
 }
 
 }  // namespace ncx::c2
+#endif  // !STRATA_USE_HIP

@@ -16,6 +16,19 @@
 // or cache a slice that another still reads or has not written yet.
 #include "ncx_c2_trunk_pp.hpp"
 
+#if defined(STRATA_USE_HIP)
+namespace ncx::c2 {
+int tpp_mode() { return 0; }
+void tpp_set_mode(int) {}
+bool tpp_supported(int, int64_t, int64_t) { return false; }
+size_t tpp_scratch_min(int64_t) { return 0; }
+void launch_tpp(const Mat&, const Act&, int, __nv_bfloat16*, int, const Scratch&, cudaStream_t) {}
+void launch_tpp(const Mat&, const Act&, int, float*, int, const Scratch&, cudaStream_t) {}
+void launch_tpp_many(const Mat*, __nv_bfloat16* const*, const int*, int, const Act&, int, const Scratch&, cudaStream_t) {}
+void launch_tpp_gdp_inputs(const Mat[6], const __nv_bfloat16*, int, __nv_bfloat16*, const Scratch&, cudaStream_t) {}
+}  // namespace ncx::c2
+#else
+
 #include <algorithm>
 #include <cstdio>
 #include <cstdlib>
@@ -948,3 +961,4 @@ void launch_tpp_gdp_inputs(const Mat w[6], const __nv_bfloat16* x, int M, __nv_b
 }
 
 }  // namespace ncx::c2
+#endif  // !STRATA_USE_HIP
