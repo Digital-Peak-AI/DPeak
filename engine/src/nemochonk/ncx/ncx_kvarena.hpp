@@ -45,6 +45,28 @@ inline size_t hip_vmm_granularity(int dev) {
     return (want >= gran && (want % gran) == 0) ? want : gran;
 }
 
+// On Linux amdgpu < 7.3.8 with ReBAR (ROCm/TheRock#8744, Strata #9409 / PR #11835),
+// hipMemUnmap followed by hipMemMap at the same VA can leave stale GPU UTCL2 entries.
+// A single allocation > 2 MiB bypasses ROCr SimpleHeap's 2 MiB block cache and forces
+// a KFD TLB flush ioctl.
+inline bool hip_vmm_flush_tlb() {
+#if defined(__linux__)
+    void* tmp = nullptr;
+    if (hipMalloc(&tmp, (size_t)4 << 20) == hipSuccess) {
+        hipFree(tmp);
+        return true;
+    }
+    if (hipMalloc(&tmp, ((size_t)2 << 20) + ((size_t)64 << 10)) == hipSuccess) {
+        hipFree(tmp);
+        return true;
+    }
+    std::fprintf(stderr, "[ncx] elastic VMM: KFD TLB flush allocation failed\n");
+    return false;
+#else
+    return true;
+#endif
+}
+
 class KvArena {
 public:
     struct Region {
@@ -52,6 +74,7 @@ public:
         size_t bytes_per_token = 0;
         size_t reserved = 0;
         size_t mapped = 0;
+        size_t unmapped_hi = 0;
         struct Chunk { hipMemGenericAllocationHandle_t h; size_t off, size; };
         std::vector<Chunk> chunks;
     };
@@ -106,11 +129,20 @@ public:
             d.flags = hipMemAccessFlagsProtReadWrite;
             if (hipMemSetAccess(r.va + r.mapped, add, &d, 1) != hipSuccess) {
                 hipMemUnmap(r.va + r.mapped, add);
+                r.unmapped_hi = std::max(r.unmapped_hi, r.mapped + add);
                 hipMemRelease(h);
                 return false;
             }
+            if (r.mapped < r.unmapped_hi) flush_pending_ = true;
             r.chunks.push_back({h, r.mapped, add});
             r.mapped = target;
+        }
+        if (flush_pending_) {
+            if (!hip_vmm_flush_tlb()) return false;
+            flush_pending_ = false;
+            for (auto& r : regions_) {
+                if (r.mapped >= r.unmapped_hi) r.unmapped_hi = 0;
+            }
         }
         return true;
     }
@@ -122,6 +154,7 @@ public:
                 const auto c = r.chunks.back();
                 r.chunks.pop_back();
                 hipMemUnmap(r.va + c.off, c.size);
+                r.unmapped_hi = std::max(r.unmapped_hi, c.off + c.size);
                 hipMemRelease(c.h);
                 r.mapped = c.off;
             }
@@ -160,6 +193,7 @@ private:
     size_t round_up(size_t n) const { return gran_ ? (n + gran_ - 1) / gran_ * gran_ : n; }
     int dev_ = 0;
     size_t max_tokens_ = 0, gran_ = 0;
+    bool flush_pending_ = false;
     std::vector<Region> regions_;
 };
 
@@ -204,6 +238,7 @@ public:
             const Chunk c = chunks_.back();
             chunks_.pop_back();
             hipMemUnmap(va_ + c.off, c.size);
+            unmapped_hi_ = std::max(unmapped_hi_, c.off + c.size);
             hipMemRelease(c.h);
             mapped_ = c.off;
             freed += c.size;
@@ -214,6 +249,7 @@ public:
     size_t grow_to(size_t target_bytes) {
         if (!va_) return 0;
         const size_t target = std::min(reserved_, round_up(target_bytes));
+        const size_t start_chunks = chunks_.size();
         while (mapped_ < target) {
             const size_t add = std::min(chunk_, target - mapped_);
             hipMemAllocationProp prop{};
@@ -228,11 +264,28 @@ public:
             d.flags = hipMemAccessFlagsProtReadWrite;
             if (hipMemSetAccess(va_ + mapped_, add, &d, 1) != hipSuccess) {
                 hipMemUnmap(va_ + mapped_, add);
+                unmapped_hi_ = std::max(unmapped_hi_, mapped_ + add);
                 hipMemRelease(h);
                 break;
             }
+            if (mapped_ < unmapped_hi_) flush_pending_ = true;
             chunks_.push_back({h, mapped_, add});
             mapped_ += add;
+        }
+        if (flush_pending_) {
+            if (!hip_vmm_flush_tlb()) {
+                while (chunks_.size() > start_chunks) {
+                    const Chunk c = chunks_.back();
+                    chunks_.pop_back();
+                    hipMemUnmap(va_ + c.off, c.size);
+                    unmapped_hi_ = std::max(unmapped_hi_, c.off + c.size);
+                    hipMemRelease(c.h);
+                    mapped_ = c.off;
+                }
+                return mapped_;
+            }
+            flush_pending_ = false;
+            if (mapped_ >= unmapped_hi_) unmapped_hi_ = 0;
         }
         return mapped_;
     }
@@ -244,6 +297,8 @@ public:
         va_ = nullptr;
         reserved_ = 0;
         mapped_ = 0;
+        unmapped_hi_ = 0;
+        flush_pending_ = false;
     }
 
 private:
@@ -251,7 +306,8 @@ private:
     size_t round_up(size_t n) const { return gran_ ? (n + gran_ - 1) / gran_ * gran_ : n; }
     int dev_ = 0;
     uint8_t* va_ = nullptr;
-    size_t gran_ = 0, chunk_ = 0, reserved_ = 0, mapped_ = 0;
+    size_t gran_ = 0, chunk_ = 0, reserved_ = 0, mapped_ = 0, unmapped_hi_ = 0;
+    bool flush_pending_ = false;
     std::vector<Chunk> chunks_;
 };
 
