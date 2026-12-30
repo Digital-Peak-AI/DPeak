@@ -69,7 +69,10 @@ if ($waiting -gt 0 -and $options -notcontains '--conversation-cache-mib') { $opt
 # All the experts on the card: nothing is borrowed for a long read, so the memory of its passes is taken once and for all
 if ($local.experts_gib -gt 0 -and $local.card_gib -ge $local.experts_gib + 8) { $i = [array]::IndexOf($options, '--tmax'); if ($i -ge 0 -and $i + 1 -lt $options.Count) { $options[$i + 1] = '4096' } }
 # Strata's server recognises the files of ISTA-DASLab and sizes the memory for its own engine. As the person's options, ours are left as they are; -1 and 0 let the engine measure
-if ((Split-Path $local.model -Leaf) -match '^NemoChonk.*GSQ-RCO') { $run.user_args = $options + @('--ram-gib', '-1', '--vram-gib', '0') } else { $run.args += $options }
+if ((Split-Path $local.model -Leaf) -match '^NemoChonk.*GSQ-RCO') {
+    foreach ($d in @(@('--ram-gib', '-1'), @('--vram-gib', '0'))) { if ($options -notcontains $d[0]) { $options += $d } }          # a value of config.json ("engine_args") wins
+    $run.user_args = $options
+} else { $run.args += $options }
 New-Item -ItemType Directory -Force $Data | Out-Null
 Write-Json $RunFile $run
 $saved = Join-Path $Data 'run.shared-settings.json'          # settings changed from the web page of an earlier run: config.json decides
