@@ -14,6 +14,7 @@ antchonk is an unofficial fork of [Strata](https://github.com/Niko1221/Strata) 0
 |---|---|---|
 | NVIDIA RTX 30, 40 or 50 with 8 GB or more, 32 GB of RAM, Windows | **[rtx/](../rtx/README.md)** | an RTX 5060 8 GB, and an RTX 5070 12 GB [by a user](https://github.com/Makdok/antchonk/issues/1) |
 | AMD RX 7900 XTX, Linux | **[amd/](../amd/README.md)** | an RX 7900 XTX 24 GB, [by a user](https://github.com/Makdok/antchonk/pull/2) |
+| AMD RX 5600 XT 6 GB (Navi 10 / RDNA1), Linux | **[navi10/](../navi10/README.md)** | an RX 5600 XT 6 GB (`gfx1010`), 32 GB RAM |
 | another card, another system or another model | [Strata](https://github.com/Niko1221/Strata) or [llama.cpp](https://github.com/ggml-org/llama.cpp) | |
 
 **Which file?** The larger it is, the closer it is to the original model. With 32 GB of RAM:
@@ -81,9 +82,11 @@ With 32 GB of RAM, the model takes almost all of it: close the browser and the g
 
 On an RX 7900 XTX with `IQ3_S`, [toreanjoel](https://github.com/Makdok/antchonk/pull/2) measured 3,673 tok/s to read 32,000 tokens, against 1,625 with the kernels of Strata in the same program, and 147 to 158 tok/s to write short answers. The code that makes it write that fast is theirs. [All the figures, and how to build it](../amd/README.md)
 
+On an RX 5600 XT 6 GB (`gfx1010`, Linux) with Contour C2-Lite (28 GB, `--ctx 262144 --kv q8_0 --spec 1 --dmtp5 gguf`), the opt-in `-DNCX_HIP_C2=ON` build reaches 286–329 tok/s reading 4K–18K prompts and 50–55 tok/s writing through the server (47.4 tok/s raw decode without the drafter, 2.5× faster prefill than the generic HIP fallback). [Details and how to build it](../navi10/README.md)
+
 ## What is different from Strata
 
-Two engines, side by side, both made from the `ncx` engine of Strata: [`ncx`](../engine/src/nemochonk/ncx) for NVIDIA cards and [`ncx_amd`](../engine/src/nemochonk/ncx_amd) for the RX 7900 XTX.
+Two source trees, side by side, both made from the `ncx` engine of Strata: [`ncx`](../engine/src/nemochonk/ncx) (CUDA for NVIDIA cards, plus the opt-in `-DNCX_HIP_C2=ON` HIP build for Linux AMD Navi 10) and [`ncx_amd`](../engine/src/nemochonk/ncx_amd) for the RX 7900 XTX.
 
 - **NVIDIA**: the three weight formats of C2-Lite that Strata does not read (Q2_K, Q5_K and Q6_K), new kernels for the mixes of formats of these files, on the card and on the processor, experts on the card chosen by the conversation, very long prompts read in parts, and drafts from the MTP block of the C2-Lite file. [How it works](../rtx/HOW-IT-WORKS.md)
 - **AMD**: new kernels to read prompts. The faster writing is by toreanjoel. [What changed](../amd/README.md#what-changed)

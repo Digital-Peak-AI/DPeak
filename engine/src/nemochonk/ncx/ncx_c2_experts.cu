@@ -28,6 +28,16 @@ namespace {
 constexpr int COLS1 = 768, COLS2 = 4096, PAIRS_MAX = XW_ROWS * XW_TOPK, A_STRIDE = 8192;
 
 // ------------------------------------------------------------------------------------------------ loads
+#if defined(STRATA_USE_HIP)
+__device__ __forceinline__ uint2 ldw8(const uint8_t* p) { return __ldg(reinterpret_cast<const uint2*>(p)); }
+__device__ __forceinline__ uint32_t ldw4(const uint8_t* p) {
+    using u32_a2_t = uint32_t __attribute__((aligned(2), may_alias));
+    return *reinterpret_cast<const u32_a2_t*>(p);
+}
+__device__ __forceinline__ uint32_t ldw2(const uint8_t* p) { return static_cast<uint32_t>(__ldg(reinterpret_cast<const uint16_t*>(p))); }
+__device__ __forceinline__ uint32_t ldw1(const uint8_t* p) { return static_cast<uint32_t>(__ldg(p)); }
+__device__ __forceinline__ uint4 ldv16(const void* p) { return *reinterpret_cast<const uint4*>(p); }
+#else
 // volatile: without it the compiler takes a load for plain arithmetic and may move it above the test that says whether there is something to read
 __device__ __forceinline__ uint2 ldw8(const uint8_t* p) {
     uint2 z;
@@ -55,6 +65,7 @@ __device__ __forceinline__ uint4 ldv16(const void* p) {
     asm volatile("ld.volatile.global.v4.u32 {%0,%1,%2,%3},[%4];" : "=r"(z.x), "=r"(z.y), "=r"(z.z), "=r"(z.w) : "l"(p));
     return z;
 }
+#endif
 __device__ __forceinline__ float half_f(uint32_t w) { return __half2float(__ushort_as_half((unsigned short)(w & 0xFFFFu))); }
 
 // An int8 dot product accumulated on these bits is a float: exact below 2^22, no conversion instruction
@@ -306,7 +317,18 @@ struct X {
 };
 
 // ------------------------------------------------------------------------------------------------ sums of a row
-__device__ __forceinline__ float shx(float v, int o) { return __shfl_xor_sync(0xffffffffu, v, o); }
+__device__ __forceinline__ float shx(float v, int o) {
+#if defined(__HIP_DEVICE_COMPILE__) && (defined(__gfx1010__) || defined(__gfx1011__) || defined(__gfx1012__))
+    if (__builtin_constant_p(o)) {
+        if (o == 1) return __int_as_float(__builtin_amdgcn_update_dpp(0, __float_as_int(v), 0x161, 0xf, 0xf, false));
+        if (o == 2) return __int_as_float(__builtin_amdgcn_update_dpp(0, __float_as_int(v), 0x162, 0xf, 0xf, false));
+        if (o == 4) return __int_as_float(__builtin_amdgcn_update_dpp(0, __float_as_int(v), 0x164, 0xf, 0xf, false));
+        if (o == 8) return __int_as_float(__builtin_amdgcn_update_dpp(0, __float_as_int(v), 0x168, 0xf, 0xf, false));
+        if (o == 16) return __int_as_float(__builtin_amdgcn_permlanex16(0, __float_as_int(v), 0x76543210, 0xfedcba98, false, false));
+    }
+#endif
+    return __shfl_xor_sync(0xffffffffu, v, o);
+}
 // 8 lanes (ib) x 4 values, the order of warp_sum_f32.  At the first levels half of the lanes keep some values and half the others
 // (an addition does not depend on the order of its two terms).  Every lane of the row returns the sum.
 __device__ __forceinline__ float row_sum(const float (&v)[4], int lane) {

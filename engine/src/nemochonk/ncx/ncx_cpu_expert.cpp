@@ -14,7 +14,9 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <fstream>
 #include <thread>
+#include <utility>
 #include <vector>
 
 #if defined(__x86_64__) || defined(_M_X64) || defined(__i386__) || defined(_M_IX86)
@@ -22,6 +24,8 @@
 #define NCX_CPU_PAUSE() _mm_pause()
 #if defined(_MSC_VER)
 #include <intrin.h>
+#elif defined(__GNUC__)
+#include <cpuid.h>
 #endif
 #else
 #define NCX_CPU_PAUSE() std::this_thread::yield()
@@ -31,6 +35,10 @@
 #define NOMINMAX
 #endif
 #include <windows.h>
+#elif defined(__linux__)
+#include <pthread.h>
+#include <sched.h>
+#include <unistd.h>
 #endif
 
 namespace ncx {
@@ -210,6 +218,12 @@ bool cpu_has(const char* what) {
     if (!std::strcmp(what, "avx512vnni"))
         return cpu_has("avx512") && __builtin_cpu_supports("avx512vnni") && __builtin_cpu_supports("avx512vbmi");
     if (!std::strcmp(what, "bmi1")) return __builtin_cpu_supports("bmi");
+    if (!std::strcmp(what, "monitorx")) {
+        unsigned int a = 0, b = 0, c = 0, d = 0;
+        if (!__get_cpuid(0x80000000u, &a, &b, &c, &d) || a < 0x80000001u) return false;
+        if (!__get_cpuid(0x80000001u, &a, &b, &c, &d)) return false;
+        return ((c >> 29) & 1u) != 0u;
+    }
     return false;
 #else
     (void)what;
@@ -236,6 +250,14 @@ bool rest_until_write(const std::atomic<uint32_t>& a, uint32_t seen) {
 #if defined(_MSC_VER) && defined(_M_X64) && !defined(__clang__)
     _mm_monitorx(&a, 0, 0);
     if (a.load(std::memory_order_acquire) == seen) _mm_mwaitx(2, 0, 170000);  // C1, with the timer
+    return true;
+#elif (defined(__GNUC__) || defined(__clang__)) && defined(__x86_64__)
+    // AMD Zen user-space MONITORX/MWAITX (CPUID 0x80000001 ECX bit 29, verified at startup by cpu_has("monitorx")).
+    // Encoded with raw opcodes so this TU compiles without requiring -mmwaitx globally.
+    asm volatile(".byte 0x0f, 0x01, 0xfa" :: "a"(&a), "c"(0u), "d"(0u) : "memory");
+    if (a.load(std::memory_order_acquire) == seen) {
+        asm volatile(".byte 0x0f, 0x01, 0xfb" :: "a"(0u), "b"(170000u), "c"(2u) : "memory");  // C1 + timer (~50 us)
+    }
     return true;
 #else
     (void)a; (void)seen;
@@ -264,6 +286,37 @@ std::vector<GROUP_AFFINITY> physical_cores() {
         o += p->Size;
     }
     return v;
+}
+#elif defined(__linux__)
+// Linux: pick one logical CPU per physical core (package_id, core_id) within the process's current affinity mask.
+// Keeps Ryzen 7 5700X (8C/16T) workers strictly on distinct physical cores with zero SMT contention.
+std::vector<int> physical_cores_linux() {
+    cpu_set_t mask;
+    CPU_ZERO(&mask);
+    if (sched_getaffinity(0, sizeof(mask), &mask) != 0) return {};
+    std::vector<std::pair<std::pair<int, int>, int>> seen;
+    const long ncpu = sysconf(_SC_NPROCESSORS_CONF);
+    const int lim = (int)std::min<long>(ncpu > 0 ? ncpu : CPU_SETSIZE, CPU_SETSIZE);
+    for (int cpu = 0; cpu < lim; ++cpu) {
+        if (!CPU_ISSET(cpu, &mask)) continue;
+        int pkg = 0, core = cpu;
+        {
+            std::ifstream fp("/sys/devices/system/cpu/cpu" + std::to_string(cpu) + "/topology/physical_package_id");
+            if (fp) fp >> pkg;
+        }
+        {
+            std::ifstream fc("/sys/devices/system/cpu/cpu" + std::to_string(cpu) + "/topology/core_id");
+            if (fc) fc >> core;
+        }
+        const std::pair<int, int> key{pkg, core};
+        bool dup = false;
+        for (const auto& kv : seen) if (kv.first == key) { dup = true; break; }
+        if (!dup) seen.push_back({key, cpu});
+    }
+    std::vector<int> out;
+    out.reserve(seen.size());
+    for (const auto& kv : seen) out.push_back(kv.second);
+    return out;
 }
 #endif
 }  // namespace
@@ -370,18 +423,47 @@ struct NcxCpuExpertPool::Impl {
         caller = nullptr;
         caller_id = 0;
     }
+#elif defined(__linux__)
+    std::vector<int> cores;                        // [0]: the caller's physical core, [1..]: one physical core per worker
+    pthread_t caller_tid{};
+    bool caller_held = false;
+    cpu_set_t caller_was{};
+    void hold_caller() {
+        free_caller();
+        if (cores.empty()) return;
+        caller_tid = pthread_self();
+        if (pthread_getaffinity_np(caller_tid, sizeof(caller_was), &caller_was) != 0) return;
+        cpu_set_t s;
+        CPU_ZERO(&s);
+        CPU_SET(cores[0], &s);
+        if (pthread_setaffinity_np(caller_tid, sizeof(s), &s) == 0) caller_held = true;
+    }
+    void free_caller() {
+        if (!caller_held) return;
+        (void)pthread_setaffinity_np(caller_tid, sizeof(caller_was), &caller_was);
+        caller_held = false;
+    }
 #endif
     void c2_start() {
         c2_ready = true;
         if (!spin_env) spin_us.store(2000, std::memory_order_relaxed);
         const char* m = std::getenv("NCX_CPU_REST");
         rest.store(!(m && std::atoi(m) == 0) && cpu_has("monitorx"), std::memory_order_relaxed);
-#if defined(_WIN32)
         const char* p = std::getenv("NCX_CPU_PIN");
         if (p && std::atoi(p) == 0) return;
+#if defined(_WIN32)
         cores = physical_cores();
         if (nthreads < 2 || nthreads > (int)cores.size()) { cores.clear(); return; }
         for (size_t i = 0; i < workers.size(); ++i) SetThreadGroupAffinity(workers[i].native_handle(), &cores[i + 1], nullptr);
+#elif defined(__linux__)
+        cores = physical_cores_linux();
+        if (nthreads < 2 || nthreads > (int)cores.size()) { cores.clear(); return; }
+        for (size_t i = 0; i < workers.size(); ++i) {
+            cpu_set_t s;
+            CPU_ZERO(&s);
+            CPU_SET(cores[i + 1], &s);
+            (void)pthread_setaffinity_np(workers[i].native_handle(), sizeof(s), &s);
+        }
 #endif
     }
     int c2_w1_blocks(int units) const { return std::clamp(units * C2_NB2 / (8 * nthreads), 1, 4); }  // blocks of 256 rows per W1 item
@@ -464,6 +546,8 @@ struct NcxCpuExpertPool::Impl {
         if (!c2_ready) c2_start();
 #if defined(_WIN32)
         if (!cores.empty() && caller_id != GetCurrentThreadId()) hold_caller();
+#elif defined(__linux__)
+        if (!cores.empty() && (!caller_held || !pthread_equal(caller_tid, pthread_self()))) hold_caller();
 #endif
         // each latent once: jobs of the same token share theirs
         czp.clear();
@@ -644,7 +728,7 @@ NcxCpuExpertPool::~NcxCpuExpertPool() {
     I.wake_gen.fetch_add(1, std::memory_order_seq_cst);
     I.wake_gen.notify_all();
     for (auto& t : I.workers) t.join();
-#if defined(_WIN32)
+#if defined(_WIN32) || defined(__linux__)
     I.free_caller();
 #endif
 }

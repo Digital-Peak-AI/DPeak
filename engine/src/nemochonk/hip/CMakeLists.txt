@@ -93,8 +93,15 @@ add_executable(nc_dbg ${CMAKE_CURRENT_SOURCE_DIR}/nc_dbg.cpp)
 target_link_libraries(nc_dbg PRIVATE nemochonk_core)
 
 # ---- ncx: the .strata v3.1 pack runtime (nc-cuda lane) on the same HIP core ----
-# ../ncx_amd is the copy of ncx for AMD cards, with the kernels for RDNA3 (../ncx is the one for NVIDIA cards)
-set(_ncx_dir ${_nc_dir}/ncx_amd)
+# ../ncx_amd is the default copy of ncx for AMD RDNA3 cards (amd/build.sh).
+# -DNCX_HIP_C2=ON builds ../ncx (C2-Lite + GSQ-RCO low-VRAM runtime) on HIP (navi10/build.sh).
+option(NCX_HIP_C2 "Build ../ncx (C2-Lite / GSQ-RCO low-VRAM runtime) on HIP instead of ../ncx_amd" OFF)
+option(NC_CPU_OPT_ZNVER3 "Opt-in AMD Zen 3 (Ryzen 5000) tuning for AVX2/C2 CPU expert kernels" OFF)
+if(NCX_HIP_C2)
+  set(_ncx_dir ${_nc_dir}/ncx)
+else()
+  set(_ncx_dir ${_nc_dir}/ncx_amd)
+endif()
 enable_language(C)
 set(_ncx_zd "${_engine_root}/third_party/zstd-dec")
 add_library(ncx_zstd STATIC
@@ -105,10 +112,19 @@ add_library(ncx_zstd STATIC
 target_include_directories(ncx_zstd PUBLIC ${_ncx_zd} ${_ncx_zd}/common ${_ncx_zd}/decompress)
 target_compile_definitions(ncx_zstd PRIVATE ZSTD_DISABLE_ASM=1)
 set(_ncx_cu ${_ncx_dir}/ncx_main.cu ${_ncx_dir}/ncx_kernels.cu)
+if(NCX_HIP_C2)
+  list(APPEND _ncx_cu
+    ${_ncx_dir}/ncx_c2_trunk.cu ${_ncx_dir}/ncx_c2_experts.cu ${_ncx_dir}/ncx_c2_step.cu
+    ${_ncx_dir}/ncx_c2_dsa_pp.cu
+    ${_ncx_dir}/ncx_c2_trunk_pp.cu ${_ncx_dir}/ncx_c2_experts_pp.cu ${_ncx_dir}/ncx_c2_gdp_pp.cu)
+endif()
 set_source_files_properties(${_ncx_cu} PROPERTIES LANGUAGE HIP)
 set(_ncx_vis ${_ncx_dir}/ncx_vision.cu)
 set_source_files_properties(${_ncx_vis} PROPERTIES LANGUAGE HIP)
 add_executable(ncx ${_ncx_cu} ${_ncx_vis} ${_ncx_dir}/ncx_pack.cpp ${_ncx_dir}/ncx_peer_hip_stub.cpp ${_ncx_dir}/ncx_vision_cpu.cpp ${_ncx_dir}/ncx_vision_img.cpp)
+if(NCX_HIP_C2)
+  target_compile_definitions(ncx PRIVATE NCX_HIP_C2=1)
+endif()
 target_include_directories(ncx PRIVATE ${_engine_root}/third_party/stb)
 target_include_directories(ncx PRIVATE ${_ncx_dir})
 target_link_libraries(ncx PRIVATE nemochonk_core ncx_zstd)
@@ -129,8 +145,18 @@ set(_ncx_cpuexp_srcs ${_ncx_dir}/ncx_cpu_expert.cpp)
 if(_nc_is_x86)
   list(APPEND _ncx_cpuexp_srcs ${_ncx_dir}/ncx_cpu_expert_avx2.cpp ${_ncx_dir}/ncx_cpu_expert_avx2q.cpp ${_ncx_dir}/ncx_cpu_expert_avx512.cpp ${_ncx_dir}/ncx_cpu_expert_avx512vnni.cpp
        ${_ncx_dir}/ncx_cpu_expert_iq_avx2.cpp ${_ncx_dir}/ncx_cpu_expert_iq_avx512.cpp)
+  if(NCX_HIP_C2)
+    list(APPEND _ncx_cpuexp_srcs ${_ncx_dir}/ncx_cpu_expert_c2.cpp)
+  endif()
   set_source_files_properties(${_ncx_dir}/ncx_cpu_expert_avx512vnni.cpp PROPERTIES COMPILE_OPTIONS "-mavx512f;-mavx512bw;-mavx512vl;-mavx512dq;-mavx512vnni;-mavx512vbmi;-mavx2;-mfma;-mf16c;-mbmi2")
   set_source_files_properties(${_ncx_dir}/ncx_cpu_expert_avx2.cpp ${_ncx_dir}/ncx_cpu_expert_avx2q.cpp ${_ncx_dir}/ncx_cpu_expert_iq_avx2.cpp PROPERTIES COMPILE_OPTIONS "-mavx2;-mfma;-mf16c")
+  if(NCX_HIP_C2)
+    set_source_files_properties(${_ncx_dir}/ncx_cpu_expert_c2.cpp PROPERTIES COMPILE_OPTIONS "-mavx2;-mfma;-mf16c")
+    if(NC_CPU_OPT_ZNVER3 AND NOT WIN32)
+      set_property(SOURCE ${_ncx_dir}/ncx_cpu_expert.cpp ${_ncx_dir}/ncx_cpu_expert_avx2.cpp ${_ncx_dir}/ncx_cpu_expert_avx2q.cpp ${_ncx_dir}/ncx_cpu_expert_iq_avx2.cpp ${_ncx_dir}/ncx_cpu_expert_c2.cpp
+                   APPEND PROPERTY COMPILE_OPTIONS "-march=znver3;-mtune=znver3;-mbmi;-mbmi2")
+    endif()
+  endif()
   set_source_files_properties(${_ncx_dir}/ncx_cpu_expert_avx512.cpp ${_ncx_dir}/ncx_cpu_expert_iq_avx512.cpp PROPERTIES COMPILE_OPTIONS "-mavx512f;-mavx512bw;-mavx512vl;-mavx512dq;-mavx2;-mfma;-mf16c;-mbmi2")
 endif()
 add_library(ncx_cpuexp STATIC ${_ncx_cpuexp_srcs})

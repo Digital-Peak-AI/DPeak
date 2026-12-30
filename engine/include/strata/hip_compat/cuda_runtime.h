@@ -60,6 +60,10 @@
 #endif
 #define cudaFuncAttributeMaxDynamicSharedMemorySize hipFuncAttributeMaxDynamicSharedMemorySize
 #define cudaFuncAttributePreferredSharedMemoryCarveout hipFuncAttributePreferredSharedMemoryCarveout
+#define cudaFuncAttributes hipFuncAttributes
+#ifndef __grid_constant__
+#define __grid_constant__
+#endif
 #define cudaGetDevice hipGetDevice
 #define cudaGetDeviceCount hipGetDeviceCount
 #define cudaSetDeviceFlags hipSetDeviceFlags
@@ -125,8 +129,11 @@ hipError_t mem_get_info(size_t* free_bytes, size_t* total_bytes);
 #define cudaRuntimeGetVersion hipRuntimeGetVersion
 #define cudaSetDevice hipSetDevice
 #define cudaStreamBeginCapture hipStreamBeginCapture
+#define cudaStreamCaptureMode hipStreamCaptureMode
 #define cudaStreamCaptureModeThreadLocal hipStreamCaptureModeThreadLocal
 #define cudaStreamCaptureModeGlobal hipStreamCaptureModeGlobal
+#define cudaStreamCaptureModeRelaxed hipStreamCaptureModeRelaxed
+#define cudaThreadExchangeStreamCaptureMode hipThreadExchangeStreamCaptureMode
 #define cudaErrorInvalidValue hipErrorInvalidValue
 #define cudaErrorNoKernelImageForDevice hipErrorNoBinaryForGpu
 #ifndef CUDART_CB
@@ -134,6 +141,7 @@ hipError_t mem_get_info(size_t* free_bytes, size_t* total_bytes);
 #endif
 #define cudaStreamCaptureStatus hipStreamCaptureStatus
 #define cudaStreamCaptureStatusNone hipStreamCaptureStatusNone
+#define cudaStreamCaptureStatusActive hipStreamCaptureStatusActive
 #define cudaStreamCreate hipStreamCreate
 #define cudaStreamCreateWithFlags hipStreamCreateWithFlags
 #define cudaStreamDestroy hipStreamDestroy
@@ -156,10 +164,10 @@ inline bool mapped_coherent_enabled() noexcept {
 }
 template <typename T>
 inline hipError_t host_alloc(T** pointer, size_t bytes, unsigned int flags = cudaHostAllocDefault) {
-#if defined(_WIN32)
-    // Windows WDDM: hipHostMallocMapped without hipHostMallocCoherent allocates cached host pages
-    // whose CPU writes and GPU PCIe reads/atomics do not snoop each other, causing doorbell hangs
-    // and stale y_miss reads.  STRATA_HIP_MAPPED_COHERENT=0 restores plain flags for diagnostics.
+#if defined(_WIN32) || defined(NCX_HIP_C2)
+    // Windows WDDM and Linux KFD C2-Lite doorbells: hipHostMallocMapped without hipHostMallocCoherent
+    // allocates cached host pages whose CPU writes and GPU PCIe reads/atomics do not snoop each other,
+    // causing doorbell hangs and stale y_miss reads.  STRATA_HIP_MAPPED_COHERENT=0 restores plain flags.
     if ((flags & cudaHostAllocMapped) != 0u && mapped_coherent_enabled()) {
         flags |= hipHostMallocCoherent;
     }
@@ -180,6 +188,10 @@ inline hipError_t malloc_host(T** pointer, size_t bytes) {
 template <typename Kernel>
 inline hipError_t cudaFuncSetAttribute(Kernel kernel, hipFuncAttribute attribute, int value) {
     return hipFuncSetAttribute(reinterpret_cast<const void*>(kernel), attribute, value);
+}
+template <typename Kernel>
+inline hipError_t cudaFuncGetAttributes(hipFuncAttributes* attr, Kernel kernel) {
+    return hipFuncGetAttributes(attr, reinterpret_cast<const void*>(kernel));
 }
 inline hipError_t cudaGraphInstantiate(hipGraphExec_t* exec, hipGraph_t graph, unsigned long long flags) {
     return hipGraphInstantiateWithFlags(exec, graph, flags);
