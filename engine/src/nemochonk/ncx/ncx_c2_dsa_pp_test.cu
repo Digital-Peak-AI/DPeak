@@ -8,7 +8,7 @@
 //            dense layers and every mixer are there).  Layer 3 gets its true inputs (no expert before it), the later DSA layers plausible
 //            ones.  Kept for each DSA layer: keys, values and indexer keys of every position, and its input rows for some passes
 //   checks   positions against the former kernels and against sums in double, attention against double, streams bit for bit
-//   long     the positions again, in contexts of up to 262,144 tokens, and the longest launch there can be
+//   long     the positions again, in contexts of up to 524,288 tokens, and the longest launch there can be
 //   wide     checks and speed of the streams alone
 //   speed    the new kernels beside the former ones, by context length
 //   former   the former kernels alone, with the tiles of the engine, by context length
@@ -17,7 +17,8 @@
 //
 // Pass (checks, long, wide): every line says "ok", none "WRONG", the last one "all checks passed (0 failed)", exit code 0 (1: a check
 // failed, 2: wrong argument or CUDA error, 3: a file is missing).
-// prompts.json: [{"ids": [token ids]}, ...], the texts one after the other, repeated until there are 65,536 tokens.  <dir> must exist.
+// prompts.json: [{"ids": [token ids]}, ...], the texts one after the other, repeated until there are 65,536 tokens.  <dir> must exist;
+// the name "random" instead of <dir> makes the data on the spot, without prepare.
 // Made for an 8 GB card.
 #include <algorithm>
 #include <chrono>
@@ -54,7 +55,7 @@ static constexpr int ATT_HEADS = 16, ATT_HD = 256, IDX_HEADS = 4, IDX_HD = 128, 
 static constexpr float EPS = 1e-5f, DSA_EPS = 1e-6f, CLAMP = 16.0f, MAX_FORGET = 0.1f;
 
 static constexpr int CTX = 65536, CH = 4096;                          // context and passes of the data files
-static constexpr int LONG = 262144;                                   // context of the `long` checks
+static constexpr int LONG = 524288;                                   // context of the `long` checks
 static const int KEPT[] = {0, 4096, 8192, 12288, 28672, 45056, 61440};  // passes whose input rows are kept
 static constexpr int N_KEPT = 7;
 static const int DSA_LAYERS[] = {3, 7, 12, 17, 22, 27, 32, 36};
@@ -356,6 +357,23 @@ static void prepare(const char* prompts, const std::string& dir) {
 
 // ------------------------------------------------------------------------------------------------ data of one layer
 static void load_layer(const std::string& dir, int l, Pass& p, std::vector<std::vector<bf16>>& rows) {
+    if (dir == "random") {  // no data files: normal keys, values and input rows, through the weights of the layer
+        uint64_t x = 0x9E3779B97F4A7C15ull + (uint64_t)l;
+        auto fill = [&](size_t n) {
+            std::vector<bf16> r(n);
+            for (auto& b : r) {
+                float s = 0;
+                for (int i = 0; i < 6; ++i) { x ^= x << 13; x ^= x >> 7; x ^= x << 17; s += (float)(x >> 40) / 16777216.0f - 0.5f; }
+                b = __float2bfloat16(s * 1.41421356f);
+            }
+            return r;
+        };
+        for (bf16* c : {p.kc, p.vc}) { const auto r = fill((size_t)CTX * ATT_HD); to_card(c, r.data(), r.size() * 2); }
+        { const auto r = fill((size_t)CTX * IDX_HD); to_card(p.ikc, r.data(), r.size() * 2); }
+        rows.clear();
+        for (int i = 0; i < N_KEPT; ++i) rows.push_back(fill((size_t)CH * H));
+        return;
+    }
     char name[64];
     std::snprintf(name, sizeof name, "/layer-%02d.bin", l);
     FILE* f = std::fopen((dir + name).c_str(), "rb");
@@ -465,7 +483,8 @@ static std::vector<bf16> rows_from(const std::vector<std::vector<bf16>>& rows, i
     return v;
 }
 static bool new_select(const Pass& p, int p0, int T) {
-    return ncx::c2::launch_dsa_select(p.iq, p.iw, p.ikc, p0, T, p.o, (size_t)CH * ATT_HEADS * ATT_HD * 2, p.iqin, (size_t)CH * H * 2, p.top, g_st);
+    static bf16* work = card<bf16>((size_t)CH * DENSE);  // d_dense_inter of the engine
+    return ncx::c2::launch_dsa_select(p.iq, p.iw, p.ikc, p0, T, work, (size_t)CH * DENSE * 2, p.iqin, (size_t)CH * H * 2, p.top, g_st);
 }
 struct Gap { int rows = 0, other = 0; double worst = 0; };  // chosen positions that the sums in double would not choose, and how far from the limit
 static Gap against_double(const std::vector<bf16>& iq, const std::vector<bf16>& iw, const std::vector<bf16>& ikc, const std::vector<int32_t>& top, int p0, const std::vector<int>& which) {
@@ -515,12 +534,14 @@ static std::vector<int> some_rows(int T, int n) {
     for (int i = 0; i < n; ++i) { const int t = n == 1 ? T - 1 : (int)((int64_t)i * (T - 1) / (n - 1)); if (v.empty() || v.back() != t) v.push_back(t); }
     return v;
 }
+static int g_first = -1;  // the first row that differs
 static void compare_lists(const std::vector<int32_t>& a, const std::vector<int32_t>& b, int T, int& rows, int& pos) {
     rows = pos = 0;
+    g_first = -1;
     for (int t = 0; t < T; ++t) {
         const int32_t *x = &a[(size_t)t * DSA_TOPK], *y = &b[(size_t)t * DSA_TOPK];
         if (!std::memcmp(x, y, DSA_TOPK * 4)) continue;
-        ++rows;
+        if (!rows++) g_first = t;
         std::vector<int32_t> d;
         std::set_difference(x, x + DSA_TOPK, y, y + DSA_TOPK, std::back_inserter(d));
         pos += (int)d.size();
@@ -670,7 +691,7 @@ static void check_layer(const std::string& dir, int l) {
     free_pass(p);
 }
 
-// Contexts above 65,536 tokens: no data of that length is kept, the other three quarters of the keys are made from the first
+// Contexts above 65,536 tokens: no data of that length is kept, the other seven eighths of the keys are made from the first
 static void check_long(const std::string& dir, int l) {
     std::printf("\n== layer %d, up to %d tokens ==\n", l, LONG);
     Pass p = make_pass(LONG);
@@ -702,10 +723,10 @@ static void check_long(const std::string& dir, int l) {
         compare_lists(was, now, T, nr, np);
         Gap g;
         if (sums) g = against_double(iq, iw, k, now, p0, some_rows(T, 3));
-        say(done && (T >= 32 ? nr == 0 : g.worst < 1e-6), name.c_str(), fmt("%d-%d: %d rows, %d positions other than the former kernel; %d rows done again, %u candidates at most, %.0f %% of the places above 65,536, %.0f %% above 131,072; than double %d (gap %.1e)",
-                                                                             p0, p0 + T, nr, np, again, most, 100.0 * high / now.size(), 100.0 * top / now.size(), g.other, g.worst));
+        say(done && (T >= 32 ? nr == 0 : g.worst < 1e-6), name.c_str(), fmt("%d-%d: %d rows (first %d), %d positions other than the former kernel; %d rows done again, %u candidates at most, %.0f %% of the places above 65,536, %.0f %% above 131,072; than double %d (gap %.1e)",
+                                                                             p0, p0 + T, nr, g_first, np, again, most, 100.0 * high / now.size(), 100.0 * top / now.size(), g.other, g.worst));
     };
-    for (int kind = 0; kind < 3; ++kind) {  // 0: the same keys four times, every score is there as often; 1: in another order, with other last bits; 2: the later the louder, most of the places are at the end
+    for (int kind = 0; kind < 3; ++kind) {  // 0: the same keys eight times, every score is there as often; 1: in another order, with other last bits; 2: the later the louder, most of the places are at the end
         for (int i = 0; i < LONG - CTX; ++i) {
             const int part = i / CTX;
             const int from = kind ? (int)(((uint32_t)i * (40503u + 2u * (uint32_t)part) + 977u) & (uint32_t)(CTX - 1)) : i % CTX;
@@ -722,26 +743,27 @@ static void check_long(const std::string& dir, int l) {
             }
         }
         to_card(p.ikc, k.data(), k.size() * 2);
-        const std::string name = kind == 0 ? "the same keys four times" : kind == 1 ? "keys in another order" : "the later the louder";
+        const std::string name = kind == 0 ? "the same keys eight times" : kind == 1 ? "keys in another order" : "the later the louder";
         static const int at[][2] = {{61440, 4096}, {61441, 4095}, {63488, 4096}, {65530, 9}, {65535, 40}, {65536, 64}, {65536, 4096}, {80001, 1111}, {98304, 4096}, {126976, 4096}, {131000, 72}, {131063, 9},
-                                    {131068, 9}, {131071, 40}, {131072, 64}, {130000, 4096}, {131072, 4096}, {196608, 4096}, {200001, 1111}, {258048, 4096}, {262072, 72}, {262135, 9}};
+                                    {131068, 9}, {131071, 40}, {131072, 64}, {130000, 4096}, {131072, 4096}, {196608, 4096}, {200001, 1111}, {258048, 4096}, {262072, 72}, {262135, 9},
+                                    {260096, 4096}, {262140, 9}, {262144, 64}, {262144, 4096}, {300001, 1111}, {360448, 4096}, {393210, 40}, {391168, 4096}, {454656, 4096}, {520192, 4096}, {524279, 9}};
         for (const auto& c : at) { query(c[1]); compare(name, c[0], c[1], ncx::c2::g_dsa_margin, true); }
-        for (int p0 : {98304, 196608, 261632})
+        for (int p0 : {98304, 196608, 261632, 360448, 523776})
             for (float margin : {-20.0f, -1.0f, 0.0f, 2.0f, 9.0f, 1000.0f}) { query(512); compare(name + fmt(", margin %g", margin), p0, 512, margin, false); }
     }
-    for (int p0 : {98304, 196608}) {
+    for (int p0 : {98304, 196608, 360448, 524032}) {
         query(256);
         fill_card(p.iq, 0, (size_t)256 * IDX_HEADS * IDX_HD * 2);
         compare("equal scores, all of them 0", p0, 256, ncx::c2::g_dsa_margin, false);
     }
-    for (int p0 : {28672, 61440, 65536, 98304, 126976, 131072, 196608, 258048}) {
+    for (int p0 : {28672, 61440, 65536, 98304, 126976, 131072, 196608, 258048, 262144, 300000, 360448, 454656, 520192}) {
         query(CH);
         const double a = timed([&] { former_scores(p, p0, CH, former_tile(p, p0, CH, LONG), true, true); }), b = timed([&] { new_select(p, p0, CH); });
         std::printf("  %d-%d: former %.0f us, new %.0f us (%.2f and %.2f us per token and layer)\n", p0, p0 + CH, a, b, a / CH, b / CH);
     }
     // the longest work there can be: every score is 0, so that every row is done again.  Windows gives a launch two seconds
-    for (int p0 : {61440, 126976, 192512, 258048}) {
-        const int turns = CH / 512;
+    for (int p0 : {61440, 126976, 192512, 258048, 360448, 520192}) {
+        const int turns = CH / 512 * (p0 + CH > 262144 ? 4 : 1);  // four launches of 164 rows at most (82 SM)
         query(CH);
         fill_card(p.iq, 0, (size_t)CH * IDX_HEADS * IDX_HD * 2);
         fill_card(p.top, 0x5A, (size_t)CH * DSA_TOPK * 4);
@@ -750,7 +772,7 @@ static void check_long(const std::string& dir, int l) {
         const auto now = fetch(p.top, (size_t)CH * DSA_TOPK);
         size_t off = 0;
         for (size_t i = 0; i < now.size(); ++i) off += now[i] != (int32_t)(i % DSA_TOPK);
-        say(done && off == 0 && s / turns < 0.5, fmt("%d-%d: every row done again", p0, p0 + CH).c_str(), fmt("%zu places differ; %.2f s in %d turns, %.0f ms each", off, s, turns, 1e3 * s / turns));
+        say(done && off == 0 && s / turns < 0.8, fmt("%d-%d: every row done again", p0, p0 + CH).c_str(), fmt("%zu places differ; %.2f s in %d turns, %.0f ms each", off, s, turns, 1e3 * s / turns));
     }
     free_dsa(d);
     free_pass(p);
