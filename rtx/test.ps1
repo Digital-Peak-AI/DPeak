@@ -6,7 +6,7 @@ Checks this engine on your card, measures it, and writes a short report to paste
 Stop the model first (stop.ps1), and close the games and the browser. It does this:
   [1] Same answers?   28,000 tokens are read twice, by the kernels of Strata and by those of this fork, and the answers are compared
   [2] Speeds          both read 4,096 and 32,768 tokens, then write 128, without the drafter
-  [3] The server      as a chat client sees it, with the drafter on a card of 11 GB or more; then a picture, when the picture reader is there
+  [3] The server      as a chat client sees it, with the drafter on a card of 15 GB or more; then a picture, when the picture reader is there
 
   -Quick          [3] only, about 2 minutes
   -NoPictures     without the picture reader

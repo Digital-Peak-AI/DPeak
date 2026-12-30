@@ -12,9 +12,9 @@ antchonk is an unofficial fork of [Strata](https://github.com/Niko1221/Strata) 0
 
 | You have | Go to | Tried on |
 |---|---|---|
-| NVIDIA RTX 30, 40 or 50 with 8 GB or more, 32 GB of RAM, Windows | **[rtx/](../rtx/README.md)** | an RTX 5060 8 GB, and an RTX 5070 12 GB [by a user](https://github.com/Makdok/antchonk/issues/1) |
+| NVIDIA RTX 30, 40 or 50 with 8 GB or more, 32 GB of RAM, Windows | **[rtx/](../rtx/README.md)** | an RTX 5060 8 GB, and by users an [RTX 3070 8 GB](https://github.com/Makdok/antchonk/issues/7), an [RTX 5070 12 GB](https://github.com/Makdok/antchonk/issues/1), an [RTX 5070 Ti 16 GB](https://github.com/Makdok/antchonk/issues/6) and a [laptop RTX 5070 Ti 12 GB](https://github.com/Makdok/antchonk/issues/5) |
 | AMD RX 7900 XTX, Linux | **[amd/](../amd/README.md)** | an RX 7900 XTX 24 GB, [by a user](https://github.com/Makdok/antchonk/pull/2) |
-| AMD RX 5600 XT 6 GB (Navi 10 / RDNA1), Linux | **[navi10/](../navi10/README.md)** | an RX 5600 XT 6 GB (`gfx1010`), 32 GB RAM |
+| AMD RX 5600 XT 6 GB (Navi 10 / RDNA1), Linux | **[navi10/](../navi10/README.md)** | an RX 5600 XT 6 GB (`gfx1010`), 32 GB of RAM, [by a user](https://github.com/Makdok/antchonk/pull/4) |
 | another card, another system or another model | [Strata](https://github.com/Niko1221/Strata) or [llama.cpp](https://github.com/ggml-org/llama.cpp) | |
 
 **Which file?** The larger it is, the closer it is to the original model. With 32 GB of RAM:

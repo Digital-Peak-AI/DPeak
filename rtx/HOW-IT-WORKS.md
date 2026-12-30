@@ -61,7 +61,7 @@ The code for RTX 30 and the code for RTX 40 read the same texts with `IQ2_XXS`, 
 
 **A larger file than the memory.** `IQ2_S` has 5 GB more experts than `IQ2_XXS`. On this PC, one in six stays on the SSD. It works because the use is so uneven: on the texts of `experts.profile`, the 10 % least used experts get 0.13 % of the requests, and the 20 % least used 1 %. Through the server, eight answers were written at 71 to 98 tok/s, 78 on average over two runs, where `IQ2_XXS` gives 98 to 142, 112 on average. 18,290 tokens are read in 5.4 to 6.1 s, instead of 5.4 to 6.2. `setup.ps1` does not choose it by itself on 8 GB: the margin is thin, and an open browser or a slow disk costs more than with `IQ2_XXS`.
 
-**The drafter, from 11 GB of card up.** These files have no MTP block: the drafts come from Strata's own drafter, a file of 1.1 GB. On 8 GB it takes the place of 230 experts, and costs more than it brings. Through the server, eight answers were written at 103 tok/s with it and 112 without it (`IQ2_XXS`), 99.5 and 103.4 with C2-Lite. Words copied from the conversation are still proposed: this needs no memory. `"drafter": "on"` or `"off"` in `config.json` decides for you.
+**The drafter, from 15 GB of card up** (11 before version 0.3.1). These files have no MTP block: the drafts come from Strata's own drafter, a file of 1.1 GB. On 8 GB it takes the place of 230 experts, and costs more than it brings. Through the server, eight answers were written at 103 tok/s with it and 112 without it (`IQ2_XXS`), 99.5 and 103.4 with C2-Lite. On an RTX 5070 12 GB, [a user measured](https://github.com/Makdok/antchonk/issues/1) 107 / 100 / 99 tok/s with it and 121 / 104 / 101 without it (`IQ2_S`). Words copied from the conversation are still proposed: this needs no memory. `"drafter": "on"` or `"off"` in `config.json` decides for you.
 
 **The thinking of earlier turns stays in the prompt**, as in Strata, also when the client leaves it out. Version 0.2 took it out. [Unsloth measured what that costs](https://unsloth.ai/docs/models/mistral-5-nemochonk): on DeepSWE, long programming tasks, the same file went from 54.5 % to 72.2 % once its earlier thinking was kept.
 
@@ -154,7 +154,7 @@ The share is lower just after a long read, and the context takes slots away as i
 | Recurrence, 32 layers | one launch per layer and no working memory. The state is more than 10 times closer to a computation in double precision than with upstream's TF32 path. Upstream's default path, in BF16, was not compared |
 
 - **Sparse attention, with the exact choice.** In 8 layers, past 2,048 tokens, a token reads only the 2,048 positions with the best scores. Past 4,096 tokens, each token first scores one position in 16 to 128, fewer as the context grows. This gives a threshold that 1.3 to 2.3 times 2,048 positions should pass (computed). Then all the scores are computed, only those above the threshold are kept, and the 2,048 best are taken among them. When too few or too many pass, the token is done again in full. The sample saves time and never changes the result.
-- **The 2-second limit of Windows.** Windows resets a card that spends more than 2 seconds in one launch. The worst case here is a chunk of 4,096 tokens that all have to be done again at 262,144 tokens of context: 3.4 s. It is cut into eight launches of 0.42 s.
+- **The 2-second limit of Windows.** Windows resets a card that spends more than 2 seconds in one launch. The worst case here is a chunk of 4,096 tokens that all have to be done again: 3.4 s at 262,144 tokens of context, cut into eight launches of 0.43 s, and 7.9 s at 524,288, cut into 32 of 0.25 s.
 - **Long prompts by parts.** The context takes its memory from the slots of the experts. Taken at once for a very long prompt, it would only leave room for short passes. So the prompt is read in parts and the context grows in between. A prompt of 235,078 tokens took three: 163,840 tokens in 10 passes with 1,112 expert slots left, 32,768 in 2 passes with 917, and 38,470 in 4 passes with 671. The next short conversation had its 1,707 slots back.
 - **Short reads**, up to 4,096 tokens, are held back by PCIe: 2,000 tokens ask for about 70 % of all the experts, and many of these serve only a few tokens. The processor computes the missing ones that are asked for least, by 8 tokens at most, while the link brings the others. On 2,000 tokens it took 115 of the 301 missing ones per layer, and the read lasted 0.86 s instead of 1.19 (earlier build).
 - **Checkpoints.** The state of a recurrent layer cannot be rewound. The engine keeps up to 12 copies of these states, 28.4 MB each, taken during a read, at its end and at the end of a reply. A new question starts from the last copy that still fits the conversation.
@@ -259,7 +259,7 @@ The other rows are 2,001 positions each. One change came after these runs: how t
 |---|---|---|
 | Experts on the processor | ggml's AVX2 kernels | same bits, 30 million numbers with 8 threads |
 | Experts on the card, reading | the kernels they replace | same bits, 272 checks |
-| Choice of the 2,048 positions | upstream's kernel, and sums in double precision | 440 checks up to 262,144 tokens, 0 wrong. Past 65,536 tokens the keys are real ones, repeated, scaled or shuffled |
+| Choice of the 2,048 positions | upstream's kernel, and sums in double precision | 440 checks up to 262,144 tokens and, since version 0.3.1, 202 from there to 524,288, 0 wrong. Past 65,536 tokens the keys are real ones, repeated, scaled or shuffled |
 | Recurrence, 2 of the 32 layers, 8,192 tokens | sums in double precision | state within 0.003 %, 0.013 % for the worst head |
 | Writing loop | the loop it replaces | same bits, 7,450 positions |
 
@@ -360,7 +360,7 @@ For a GGUF, five of upstream's defaults change. The processor computes missing e
 - **Less than 32 GB of RAM**, Linux, two cards.
 - **AMD cards.** This engine is for NVIDIA cards only. The one in `engine/src/nemochonk/ncx_amd` is for the RX 7900 XTX: [amd/README.md](../amd/README.md).
 - **Another file.** `setup.ps1` refuses another tokenizer or chat template, and the engine refuses a header that contradicts one of the 20 constants it is built with ([README.md](README.md#another-file)). The files that were tried are C2-Lite, `IQ2_XXS` and `IQ2_S`. Strata's own packs of this model family were not run with this build.
-- **The end of the context.** The longest conversation reached 240,247 tokens and the longest text 250,000, out of 262,144.
+- **The end of the context.** With the default 262,144, the longest conversation reached 240,247 tokens and the longest text 250,000. With version 0.3.1 and `-Context 524288`, one text of 442,600 tokens was read in 621 s, 873 with version 0.3, and 400 more were written at 32 tok/s. At that length no expert is left on a card of 8 GB. The answers were not compared with those of llama.cpp beyond 250,000 tokens.
 - **Several requests at once.** They wait for each other. The other conversations wait in RAM, as many as the size in `config.json` allows (section 0).
 - **No** grammar for tool calls, repetition penalties or `logprobs`. This is the same in upstream for this model. A request for penalties, `logit_bias` or `logprobs` gets an error 400.
 - **Not measured**: KL with drafts after a long read, power, noise.
@@ -376,6 +376,7 @@ For a GGUF, five of upstream's defaults change. The processor computes missing e
 - `ncx_iq_codec.cuh`, `ncx_pack.cpp` and neighbours: the formats Q2_K, Q5_K and Q6_K, the MTP block of the GGUF, experts kept as pages of the file. Version 0.2 also had its own IQ1_S: Strata 0.2.43 reads it, and its version is the one kept.
 - `ncx_c2_step.*`, `ncx_c2_trunk.*`, `ncx_c2_experts.*`, `ncx_cpu_expert_c2.*`: writing. `ncx_c2_cache.inc`: choice of the experts on the card.
 - `ncx_c2_*_pp.*`, `ncx_c2_assist.inc`: reading. `ncx_c2_replay.inc`, `ncx_c2_*test*`: speed on recorded text, checks of the kernels.
+- The choice of the 2,048 positions beyond 262,144 tokens was also written by doplerer ([#10](https://github.com/Makdok/antchonk/pull/10)), with the same idea, on the same day. The two are merged, and the checks on random data are theirs.
 - Ideas taken from Strata after 0.2.43, in code of our own: the tokens of a window drawn in one wait (0.2.44), and the first steps of a drafter left out of its timing ([#11696](https://github.com/Niko1221/Strata/pull/11696)).
 - `ncx_main.cu`, `ncx_serve.inc`: reading by parts, memory guard, the memory other programs hold on the card, wide passes and checkpoints in the server.
 
