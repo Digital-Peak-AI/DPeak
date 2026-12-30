@@ -36,8 +36,8 @@ function Get-CardMiB {
 # How pictures are read (config.json, "pictures"). auto is demand: the card takes the picture reader from its file for each picture, and gives the room back. gpu: the reader stays on the card. cpu: the processor, slow
 function Get-PicturePlace([string]$Setting) { if ($Setting -in 'cpu', 'gpu') { $Setting } else { 'demand' } }
 
-# Does the drafter run (config.json, "drafter": on, off or auto)? It takes 1 GiB of the card. On 8 GB, the experts that fit in its place are worth more: 112 tok/s without it, 103 with it (RTX 5060)
-function Test-Drafter([string]$Setting, [double]$CardGiB) { $Setting -in 'on', 'true' -or ($Setting -notin 'off', 'false' -and $CardGiB -ge 11) }
+# Does the drafter run (config.json, "drafter": on, off or auto)? It takes 1 GiB of the card. On 8 GB, the experts that fit in its place are worth more: 112 tok/s without it, 103 with it (RTX 5060). On 12 GB too: 121 and 107 (RTX 5070, issue 1)
+function Test-Drafter([string]$Setting, [double]$CardGiB) { $Setting -in 'on', 'true' -or ($Setting -notin 'off', 'false' -and $CardGiB -ge 15) }
 
 # GiB of RAM this file needs beside this card: the experts the card has no room for, 1 for the engine and the server, and the picture reader when it stays: 1.7 in RAM, or 2.1 on the card
 function Get-RamNeed($Entry, [double]$CardGiB, [string]$Pictures) {

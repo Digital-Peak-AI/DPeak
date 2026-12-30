@@ -4,7 +4,7 @@ How to install, start, stop and measure it. How the engine works and how it was 
 
 ## You need
 
-- **An NVIDIA RTX 30, 40 or 50 card with 8 GB or more.** Tried on an RTX 5060 8 GB, and by a user on an RTX 5070 12 GB: see [Another card](#another-card).
+- **An NVIDIA RTX 30, 40 or 50 card with 8 GB or more.** Tried on an RTX 5060 8 GB, and by users on an RTX 3070 8 GB, an RTX 5070 12 GB, an RTX 5070 Ti 16 GB and a laptop RTX 5070 Ti 12 GB: see [Another card](#another-card).
 - **32 GB of RAM or more.** With 32 GB the model takes almost all of it.
 - **Windows 10 or 11, 64-bit** (tried on Windows 11) and an NVIDIA driver 576.57 or newer (tried with 621.47).
 - 33 to 46 GB of free disk space, on an SSD.
@@ -18,7 +18,7 @@ How to install, start, stop and measure it. How the engine works and how it was 
 powershell -ExecutionPolicy Bypass -File rtx\setup.ps1 -Download
 ```
 
-It looks at the card and the RAM, chooses the model file, downloads it and checks it. It also takes the picture reader (1.7 GB), the drafter for cards of 11 GB or more (1.1 GB), three CUDA libraries from NVIDIA's packages on PyPI (557 MB), and Python from nuget.org when the PC has none. Everything stays in the `rtx` folder, without administrator rights. To uninstall, delete the folder.
+It looks at the card and the RAM, chooses the model file, downloads it and checks it. It also takes the picture reader (1.7 GB), the drafter for cards of 15 GB or more (1.1 GB), three CUDA libraries from NVIDIA's packages on PyPI (557 MB), and Python from nuget.org when the PC has none. Everything stays in the `rtx` folder, without administrator rights. To uninstall, delete the folder.
 
 A download that was cut goes on from where it stopped: run the same command again. `-Folder D:\models` puts the files elsewhere, or finds the ones you already have.
 
@@ -77,14 +77,14 @@ Only this PC can reach it. It is ready in 15 to 90 seconds. One request at a tim
 | `start.ps1` | |
 |---|---|
 | `-Effort low`, `high` or `max` | how long the model thinks; its own default is `high` |
-| `-Context 131072` | a smaller context. Short conversations do not get faster: the memory of the context grows with the conversation |
+| `-Context 131072` | another context, 524288 at most. A smaller one does not make short conversations faster: the memory of the context grows with the conversation |
 | `-NoPictures` | pictures are refused |
 | `-Port 8100` | another port |
 | `-Set NCX_NAME=VALUE` | a switch of the engine, listed in [HOW-IT-WORKS.md](HOW-IT-WORKS.md) |
 
 `config.json` keeps the permanent settings. `max_tokens` is the longest answer when the application does not ask for a number: 64,000 tokens, thinking included. This model can think for a long time, so a low limit cuts it before the answer. If the thinking goes on, the server warns the model at about two thirds of the limit, closes the thinking at three quarters, and the model answers with what it has.
 
-`drafter` in `config.json`: `auto` uses the drafter on cards of 11 GB or more, as Strata does. On my 8 GB card it makes the model write slower. `on` and `off` choose for you; after `on`, run `setup.ps1 -Download` again.
+`drafter` in `config.json`: `auto` uses the drafter on cards of 15 GB or more. On my 8 GB card it makes the model write slower, and [on an RTX 5070 12 GB](https://github.com/Makdok/antchonk/issues/1) too. `on` and `off` choose for you; after `on`, run `setup.ps1 -Download` again.
 
 `conversations_mib` is the RAM that keeps the other conversations while one is running, so that they come back at once: 1.1 GB for 100,000 tokens. `auto` takes 1 to 8 GB, depending on what the model leaves. 0 keeps only the last one, and the others are read again.
 
@@ -114,13 +114,22 @@ Then run `setup.ps1` as above. The engine is built for the card of this PC. `bui
 
 ## Another card
 
-The ready-made engine contains code for RTX 30, 40 and 50 cards, and each card takes its own. `setup.ps1` refuses older ones. Everything was checked on an RTX 5060 8 GB. A user measured version 0.2 on an RTX 5070 12 GB: [4,555 to 5,147 tok/s read, 120 to 129 written](https://github.com/Makdok/antchonk/issues/1), with C2-Lite. The rest of this list comes from reading the code, except the answers of the RTX 30 and 40 code:
+The ready-made engine contains code for RTX 30, 40 and 50 cards, and each card takes its own. `setup.ps1` refuses older ones. Everything was checked on an RTX 5060 8 GB. Users ran version 0.3 on other cards:
+
+| Card | File | Read 18,000 / 58,000 tokens | Write |
+|---|---|---:|---:|
+| [RTX 5070 12 GB](https://github.com/Makdok/antchonk/issues/1), without the drafter | `IQ2_S` | 4,090 / 4,890 tok/s | 101 to 121 tok/s |
+| [RTX 5070 Ti 12 GB, laptop](https://github.com/Makdok/antchonk/issues/5), with the drafter | `IQ2_S` | 2,660 / 3,146 tok/s | 61 to 74 tok/s |
+| [RTX 5070 Ti 16 GB](https://github.com/Makdok/antchonk/issues/6), with the drafter | `IQ2_XXS` | | 135 to 254 tok/s |
+| [RTX 3070 8 GB](https://github.com/Makdok/antchonk/issues/7), 64 GB of RAM, own build | `IQ2_S` | 3,550 at 13,500 tokens, 3,820 at 39,700 | 81 tok/s |
+
+The rest of this list comes from reading the code, except the answers of the RTX 30 and 40 code:
 
 | | |
 |---|---|
 | 12 to 24 GB | The same path, with more experts on the card: faster, and with a file closer to the original. |
 | RTX 5090, 32 GB | The smaller files fit whole, and the engine takes Strata's path for writing then. Never run. |
-| RTX 40 and 30 | The same path as RTX 50. Their code was run on the RTX 5060, whose driver can compile it again: the answers are [as close to llama.cpp](HOW-IT-WORKS.md#7-faithfulness). It never ran on one of these cards. |
+| RTX 40 and 30 | The same path as RTX 50. Their code was run on the RTX 5060, whose driver can compile it again: the answers are [as close to llama.cpp](HOW-IT-WORKS.md#7-faithfulness). An RTX 3070 has run it since. No RTX 40 yet. |
 | RTX 20 and older | No. The new kernels need compute capability 8.0. |
 | AMD, Intel | No. For an RX 7900 XTX, see [amd/](../amd/README.md). For the others, [Strata](https://github.com/Niko1221/Strata). |
 

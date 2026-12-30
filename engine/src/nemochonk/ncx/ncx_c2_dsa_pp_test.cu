@@ -2,13 +2,14 @@
 // former kernels (nc_kernels.cu, ncx_dsa_prefill.cuh: what the engine runs with NCX_C2_DPP=0) and sums in double.  CMake target of the same name.
 //
 //   ncx_c2_dsa_pp_test prepare <model.gguf> <prompts.json> <dir>        once: writes <dir>/layer-NN.bin, about 0.25 GB for each of the 8 DSA layers
-//   ncx_c2_dsa_pp_test <model.gguf> <dir> [checks] [long] [wide] [speed] [former] [dump] [--layers 3,17,36] [--at 0,4096,12288,28672,61440]
+//   ncx_c2_dsa_pp_test <model.gguf> <dir> [checks] [long] [far] [wide] [speed] [former] [dump] [--layers 3,17,36] [--at 0,4096,12288,28672,61440]
 //
 //   prepare  the trunk of the file read over 65,536 tokens of real texts, passes of 4,096, without the routed experts (shared experts,
 //            dense layers and every mixer are there).  Layer 3 gets its true inputs (no expert before it), the later DSA layers plausible
 //            ones.  Kept for each DSA layer: keys, values and indexer keys of every position, and its input rows for some passes
 //   checks   positions against the former kernels and against sums in double, attention against double, streams bit for bit
-//   long     the positions again, in contexts of up to 524,288 tokens, and the longest launch there can be
+//   long     the positions again, in contexts of up to 262,144 tokens, and the longest launch there can be
+//   far      the same checks up to 524,288 tokens, the ones above 262,144 only
 //   wide     checks and speed of the streams alone
 //   speed    the new kernels beside the former ones, by context length
 //   former   the former kernels alone, with the tiles of the engine, by context length
@@ -55,7 +56,7 @@ static constexpr int ATT_HEADS = 16, ATT_HD = 256, IDX_HEADS = 4, IDX_HD = 128, 
 static constexpr float EPS = 1e-5f, DSA_EPS = 1e-6f, CLAMP = 16.0f, MAX_FORGET = 0.1f;
 
 static constexpr int CTX = 65536, CH = 4096;                          // context and passes of the data files
-static constexpr int LONG = 524288;                                   // context of the `long` checks
+static int LONG = 262144;                                             // context of the `long` checks (524,288: `far`)
 static const int KEPT[] = {0, 4096, 8192, 12288, 28672, 45056, 61440};  // passes whose input rows are kept
 static constexpr int N_KEPT = 7;
 static const int DSA_LAYERS[] = {3, 7, 12, 17, 22, 27, 32, 36};
@@ -148,7 +149,7 @@ static void lin(const bf16* x, const bf16* w, bf16* y, int M, int N, int K) { nc
 
 // ------------------------------------------------------------------------------------------------ one DSA pass, as Engine::run_dsa
 struct Pass {  // buffers of a pass of CH rows (alloc_row_scratch), and the caches
-    bf16 *x, *q, *k, *v, *o, *iqin, *iq, *ik, *ikn, *iw;
+    bf16 *x, *q, *k, *v, *o, *iqin, *iq, *ik, *ikn, *iw, *dense;
     int32_t* top;
     float* scores;
     size_t score_elems = 0;
@@ -162,6 +163,7 @@ static Pass make_pass(int ctx = CTX) {
     p.v = card<bf16>((size_t)CH * ATT_HD);
     p.o = card<bf16>((size_t)CH * ATT_HEADS * ATT_HD);
     p.iqin = card<bf16>((size_t)CH * H);
+    p.dense = card<bf16>((size_t)CH * DENSE);  // d_dense_inter of the engine
     p.iq = card<bf16>((size_t)CH * IDX_HEADS * IDX_HD);
     p.ik = card<bf16>((size_t)CH * IDX_HD);
     p.ikn = card<bf16>((size_t)CH * IDX_HD);
@@ -174,7 +176,7 @@ static Pass make_pass(int ctx = CTX) {
     p.ikc = card<bf16>((size_t)ctx * IDX_HD);
     return p;
 }
-static void free_pass(Pass& p) { free_all({p.x, p.q, p.k, p.v, p.o, p.iqin, p.iq, p.ik, p.ikn, p.iw, p.top, p.scores, p.kc, p.vc, p.ikc}); }
+static void free_pass(Pass& p) { free_all({p.x, p.q, p.k, p.v, p.o, p.dense, p.iqin, p.iq, p.ik, p.ikn, p.iw, p.top, p.scores, p.kc, p.vc, p.ikc}); }
 
 static void dsa_inputs(const Dsa& d, Pass& p, int T) {
     lin(p.x, d.wq, p.q, T, ATT_HEADS * ATT_HD, H);
@@ -483,8 +485,7 @@ static std::vector<bf16> rows_from(const std::vector<std::vector<bf16>>& rows, i
     return v;
 }
 static bool new_select(const Pass& p, int p0, int T) {
-    static bf16* work = card<bf16>((size_t)CH * DENSE);  // d_dense_inter of the engine
-    return ncx::c2::launch_dsa_select(p.iq, p.iw, p.ikc, p0, T, work, (size_t)CH * DENSE * 2, p.iqin, (size_t)CH * H * 2, p.top, g_st);
+    return ncx::c2::launch_dsa_select(p.iq, p.iw, p.ikc, p0, T, p.dense, (size_t)CH * DENSE * 2, p.iqin, (size_t)CH * H * 2, p.top, g_st);
 }
 struct Gap { int rows = 0, other = 0; double worst = 0; };  // chosen positions that the sums in double would not choose, and how far from the limit
 static Gap against_double(const std::vector<bf16>& iq, const std::vector<bf16>& iw, const std::vector<bf16>& ikc, const std::vector<int32_t>& top, int p0, const std::vector<int>& which) {
@@ -691,8 +692,9 @@ static void check_layer(const std::string& dir, int l) {
     free_pass(p);
 }
 
-// Contexts above 65,536 tokens: no data of that length is kept, the other seven eighths of the keys are made from the first
+// Contexts above 65,536 tokens: no data of that length is kept, the other three quarters of the keys are made from the first
 static void check_long(const std::string& dir, int l) {
+    const bool FAR = LONG > 262144;
     std::printf("\n== layer %d, up to %d tokens ==\n", l, LONG);
     Pass p = make_pass(LONG);
     Dsa d = up_dsa(l);
@@ -723,10 +725,13 @@ static void check_long(const std::string& dir, int l) {
         compare_lists(was, now, T, nr, np);
         Gap g;
         if (sums) g = against_double(iq, iw, k, now, p0, some_rows(T, 3));
-        say(done && (T >= 32 ? nr == 0 : g.worst < 1e-6), name.c_str(), fmt("%d-%d: %d rows (first %d), %d positions other than the former kernel; %d rows done again, %u candidates at most, %.0f %% of the places above 65,536, %.0f %% above 131,072; than double %d (gap %.1e)",
+        // the former kernels go by tiles: a last tile of less than 32 rows takes another path, whose sums are rounded otherwise.  A choice that differs there must be a tie for the sums in double
+        const int tile = former_tile(p, p0, T, LONG), tail = T % tile < 32 ? T - T % tile : T;
+        const bool tie = nr && g_first >= tail && against_double(iq, iw, k, now, p0, {g_first}).worst < 1e-6;
+        say(done && (T >= 32 ? nr == 0 || tie : g.worst < 1e-6), name.c_str(), fmt("%d-%d: %d rows (first %d), %d positions other than the former kernel; %d rows done again, %u candidates at most, %.0f %% of the places above 65,536, %.0f %% above 131,072; than double %d (gap %.1e)",
                                                                              p0, p0 + T, nr, g_first, np, again, most, 100.0 * high / now.size(), 100.0 * top / now.size(), g.other, g.worst));
     };
-    for (int kind = 0; kind < 3; ++kind) {  // 0: the same keys eight times, every score is there as often; 1: in another order, with other last bits; 2: the later the louder, most of the places are at the end
+    for (int kind = 0; kind < 3; ++kind) {  // 0: the same keys four times, every score is there as often; 1: in another order, with other last bits; 2: the later the louder, most of the places are at the end
         for (int i = 0; i < LONG - CTX; ++i) {
             const int part = i / CTX;
             const int from = kind ? (int)(((uint32_t)i * (40503u + 2u * (uint32_t)part) + 977u) & (uint32_t)(CTX - 1)) : i % CTX;
@@ -743,27 +748,28 @@ static void check_long(const std::string& dir, int l) {
             }
         }
         to_card(p.ikc, k.data(), k.size() * 2);
-        const std::string name = kind == 0 ? "the same keys eight times" : kind == 1 ? "keys in another order" : "the later the louder";
+        const std::string name = kind == 0 ? "the same keys again and again" : kind == 1 ? "keys in another order" : "the later the louder";
         static const int at[][2] = {{61440, 4096}, {61441, 4095}, {63488, 4096}, {65530, 9}, {65535, 40}, {65536, 64}, {65536, 4096}, {80001, 1111}, {98304, 4096}, {126976, 4096}, {131000, 72}, {131063, 9},
-                                    {131068, 9}, {131071, 40}, {131072, 64}, {130000, 4096}, {131072, 4096}, {196608, 4096}, {200001, 1111}, {258048, 4096}, {262072, 72}, {262135, 9},
-                                    {260096, 4096}, {262140, 9}, {262144, 64}, {262144, 4096}, {300001, 1111}, {360448, 4096}, {393210, 40}, {391168, 4096}, {454656, 4096}, {520192, 4096}, {524279, 9}};
-        for (const auto& c : at) { query(c[1]); compare(name, c[0], c[1], ncx::c2::g_dsa_margin, true); }
-        for (int p0 : {98304, 196608, 261632, 360448, 523776})
+                                    {131068, 9}, {131071, 40}, {131072, 64}, {130000, 4096}, {131072, 4096}, {196608, 4096}, {200001, 1111}, {258048, 4096}, {262072, 72}, {262135, 9}};
+        static const int beyond[][2] = {{258049, 4096}, {262100, 72}, {262144, 64}, {262144, 4096}, {300001, 1111}, {327680, 4096}, {389120, 4096}, {393210, 40}, {393216, 4096}, {442598, 2048}, {458752, 4096}, {520192, 4096}, {524216, 72}, {524279, 9}};
+        if (FAR) for (const auto& c : beyond) { query(c[1]); compare(name, c[0], c[1], ncx::c2::g_dsa_margin, true); }
+        else for (const auto& c : at) { query(c[1]); compare(name, c[0], c[1], ncx::c2::g_dsa_margin, true); }
+        for (int p0 : FAR ? std::vector<int>{262144, 393216, 523776} : std::vector<int>{98304, 196608, 261632})
             for (float margin : {-20.0f, -1.0f, 0.0f, 2.0f, 9.0f, 1000.0f}) { query(512); compare(name + fmt(", margin %g", margin), p0, 512, margin, false); }
     }
-    for (int p0 : {98304, 196608, 360448, 524032}) {
+    for (int p0 : FAR ? std::vector<int>{294912, 491520} : std::vector<int>{98304, 196608}) {
         query(256);
         fill_card(p.iq, 0, (size_t)256 * IDX_HEADS * IDX_HD * 2);
         compare("equal scores, all of them 0", p0, 256, ncx::c2::g_dsa_margin, false);
     }
-    for (int p0 : {28672, 61440, 65536, 98304, 126976, 131072, 196608, 258048, 262144, 300000, 360448, 454656, 520192}) {
+    for (int p0 : FAR ? std::vector<int>{258048, 262144, 327680, 393216, 458752, 520192} : std::vector<int>{28672, 61440, 65536, 98304, 126976, 131072, 196608, 258048}) {
         query(CH);
         const double a = timed([&] { former_scores(p, p0, CH, former_tile(p, p0, CH, LONG), true, true); }), b = timed([&] { new_select(p, p0, CH); });
         std::printf("  %d-%d: former %.0f us, new %.0f us (%.2f and %.2f us per token and layer)\n", p0, p0 + CH, a, b, a / CH, b / CH);
     }
     // the longest work there can be: every score is 0, so that every row is done again.  Windows gives a launch two seconds
-    for (int p0 : {61440, 126976, 192512, 258048, 360448, 520192}) {
-        const int turns = CH / 512 * (p0 + CH > 262144 ? 4 : 1);  // four launches of 164 rows at most (82 SM)
+    for (int p0 : FAR ? std::vector<int>{262144, 393216, 520192} : std::vector<int>{61440, 126976, 192512, 258048}) {
+        const int turns = CH / (p0 + CH > 393216 ? 128 : FAR ? 256 : 512);
         query(CH);
         fill_card(p.iq, 0, (size_t)CH * IDX_HEADS * IDX_HD * 2);
         fill_card(p.top, 0x5A, (size_t)CH * DSA_TOPK * 4);
@@ -772,7 +778,7 @@ static void check_long(const std::string& dir, int l) {
         const auto now = fetch(p.top, (size_t)CH * DSA_TOPK);
         size_t off = 0;
         for (size_t i = 0; i < now.size(); ++i) off += now[i] != (int32_t)(i % DSA_TOPK);
-        say(done && off == 0 && s / turns < 0.8, fmt("%d-%d: every row done again", p0, p0 + CH).c_str(), fmt("%zu places differ; %.2f s in %d turns, %.0f ms each", off, s, turns, 1e3 * s / turns));
+        say(done && off == 0 && s / turns < 0.5, fmt("%d-%d: every row done again", p0, p0 + CH).c_str(), fmt("%zu places differ; %.2f s in %d turns, %.0f ms each", off, s, turns, 1e3 * s / turns));
     }
     free_dsa(d);
     free_pass(p);
@@ -910,7 +916,7 @@ int main(int argc, char** argv) {
     const bool prep = argc > 1 && std::string(argv[1]) == "prepare";
     if (argc < (prep ? 5 : 3)) {
         std::fprintf(stderr, "usage: ncx_c2_dsa_pp_test prepare <model.gguf> <prompts.json> <dir>\n"
-                             "       ncx_c2_dsa_pp_test <model.gguf> <dir> [checks] [long] [wide] [speed] [former] [dump] [--layers 3,17,36] [--at 0,4096,12288,28672,61440]\n");
+                             "       ncx_c2_dsa_pp_test <model.gguf> <dir> [checks] [long] [far] [wide] [speed] [former] [dump] [--layers 3,17,36] [--at 0,4096,12288,28672,61440]\n");
         return 2;
     }
     CK(cudaSetDevice(0));
@@ -927,7 +933,7 @@ int main(int argc, char** argv) {
     if (!g_pk.open(argv[prep ? 2 : 1], err)) die("open: " + err);
     if (prep) { prepare(argv[3], argv[4]); return 0; }
     const std::string dir = argv[2];
-    bool w_former = false, w_dump = false, w_checks = false, w_speed = false, w_wide = false, w_long = false;
+    bool w_former = false, w_dump = false, w_checks = false, w_speed = false, w_wide = false, w_long = false, w_far = false;
     std::vector<int> layers = {3, 17, 36}, at = {0, 4096, 12288, 28672, 61440};
     for (int i = 3; i < argc; ++i) {
         const std::string a = argv[i];
@@ -936,6 +942,7 @@ int main(int argc, char** argv) {
         else if (a == "checks") w_checks = true;
         else if (a == "speed") w_speed = true;
         else if (a == "long") w_long = true;  // contexts above 65,536 tokens
+        else if (a == "far") w_far = true;    // contexts above 262,144 tokens
         else if (a == "wide") w_wide = true;  // checks and speed of the streams alone
         else if (a == "--layers" && i + 1 < argc) layers = ints(argv[++i]);
         else if (a == "--at" && i + 1 < argc) at = ints(argv[++i]);
@@ -948,6 +955,7 @@ int main(int argc, char** argv) {
     if (w_checks || w_wide) check_wide();
     if (w_checks) for (int l : layers) check_layer(dir, l);
     if (w_long) for (int l : layers) check_long(dir, l);
-    if (w_checks || w_wide || w_long) std::printf("\n%s (%d failed)\n", g_failed ? "FAILED" : "all checks passed", g_failed);
+    if (w_far) { LONG = 524288; for (int l : layers) check_long(dir, l); }
+    if (w_checks || w_wide || w_long || w_far) std::printf("\n%s (%d failed)\n", g_failed ? "FAILED" : "all checks passed", g_failed);
     return g_failed ? 1 : 0;
 }

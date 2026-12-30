@@ -3455,8 +3455,23 @@ void Engine::setup_experts() {
                     pinned.push_back(g);
                 }
                 if (off == 0) break;
+                // What is locked after this block (staging of the step, tables, pictures) is small, but it has no second try: its place must be there too
+                auto room_left = [&]() {
+                    void* more = nullptr;
+                    if (!pack.is_gguf) return true;
+                    if (cudaHostAlloc(&more, (size_t)128 << 20, cudaHostAllocMapped) == cudaSuccess) { (void)cudaFreeHost(more); return true; }
+                    (void)cudaGetLastError();
+                    return false;
+                };
                 cudaError_t alloc_rc = cudaHostAlloc((void**)&pin, (size_t)off, cudaHostAllocMapped);
-                if (alloc_rc == cudaSuccess) { pin_mapped = true; break; }
+                if (alloc_rc == cudaSuccess && room_left()) { pin_mapped = true; break; }
+                if (alloc_rc == cudaSuccess) {
+                    (void)cudaFreeHost(pin);
+                    pin = nullptr;
+                    std::fprintf(stderr, "[ncx] pinned RAM tier: %.2f GiB leaves no room for the rest; 0.5 GiB less\n", off / 1073741824.0);
+                    budget = off > (512ull << 20) ? off - (512ull << 20) : 0;
+                    continue;
+                }
                 (void)cudaGetLastError();
                 pin = nullptr;
                 alloc_rc = cudaMallocHost(&pin, (size_t)off);
@@ -5109,11 +5124,29 @@ void Engine::run_moe_pool(Layer& l, int T, int phase) {
         for (int e : resident) protect[(size_t)tier.res[(size_t)(base_g + e)]] = 1;
         pp.grp.clear();
         pp.tmp_scratch.clear();
+        int turns = 0;
+        // More absent experts than places (the context has taken almost every hot slot): run those that are there, then their transit places serve again
+        auto run_and_free = [&]() {
+            CK(cudaEventRecord(ev_copy, stc));
+            CK(cudaStreamWaitEvent(st, ev_copy, 0));
+            run_group(pp.grp);
+            if (++turns % 8 == 0) CK(cudaStreamSynchronize(st));  // the staging ring of pool_group has 16 entries
+            CK(cudaEventRecord(ev_comp[0], st));
+            CK(cudaStreamWaitEvent(stc, ev_comp[0], 0));
+            for (int ss : pp.tmp_scratch) {
+                const int g = tier.slot_g[(size_t)ss];
+                if (g >= 0) tier.res[(size_t)g] = -1;
+                tier.slot_g[(size_t)ss] = -1;
+            }
+            pp.tmp_scratch.clear();
+            pp.grp.clear();
+        };
         for (int e : missing) {
             const int g = base_g + e;
             const uint32_t bytes_g = pack.experts[(size_t)g].bytes;
             const int s = pool_heat ? pick_victim_heat(protect, bytes_g) : pick_victim(protect, true, bytes_g);
             if (s < 0) {
+                if (tier.nhot + (int)pp.tmp_scratch.size() >= tier.nslots && !pp.tmp_scratch.empty()) run_and_free();
                 const int ss = tier.nhot + (int)pp.tmp_scratch.size();
                 if (ss < tier.nslots) {
                     fetch_expert(g, ss, stc);
@@ -5263,6 +5296,10 @@ void Engine::run_moe_pool(Layer& l, int T, int phase) {
             CK(cudaStreamWaitEvent(st, ev_copy, 0));
         }
         run_group(grp);
+        if (cc && i < missing.size()) {  // the next copies may take the places that these kernels read
+            CK(cudaEventRecord(ev_comp[0], st));
+            CK(cudaStreamWaitEvent(stc, ev_comp[0], 0));
+        }
         for (int ss : tmp_sc) {
             const int g = tier.slot_g[(size_t)ss];
             if (g >= 0) tier.res[(size_t)g] = -1;

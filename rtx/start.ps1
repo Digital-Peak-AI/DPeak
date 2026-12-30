@@ -6,7 +6,7 @@ Starts Mistral 5 Nano 95B-A7B: an OpenAI- and Anthropic-compatible server and a 
 
   -Effort low|high|max    how long the model thinks (its own default is high)
   -Port N                 another port
-  -Context N              another context, prompt and answer together (at most 262144)
+  -Context N              another context, prompt and answer together (262144 in config.json, at most 524288)
   -NoPictures             pictures are refused, for this start
   -Set NCX_X=1,NCX_Y=0    environment variables of the engine, for this start (list: HOW-IT-WORKS.md)
   -Wait N                 seconds to wait for the model (default 1800; a server that stops is noticed at once)
@@ -38,7 +38,7 @@ if (Get-OurProcess) { Write-Output "Already running. To stop it: $stop"; exit 1 
 $cfg = $Settings
 if ($Port -le 0) { $Port = $cfg.port }
 if ($Context -le 0) { $Context = $cfg.context }
-if ($Context -gt 262144) { Write-Output 'The context goes up to 262144 tokens.'; exit 1 }
+if ($Context -gt 524288) { Write-Output 'The context goes up to 524288 tokens.'; exit 1 }
 if (-not $Effort) { $Effort = "$($cfg.reasoning_effort)" }
 $taken = Get-NetTCPConnection -LocalPort $Port -State Listen -ErrorAction SilentlyContinue | Select-Object -First 1
 if ($taken) { Write-Output "Port $Port is taken by $((Get-Process -Id $taken.OwningProcess -ErrorAction SilentlyContinue).ProcessName) (process $($taken.OwningProcess)). Choose another one: -Port N"; exit 1 }
