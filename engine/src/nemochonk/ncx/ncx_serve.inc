@@ -577,6 +577,42 @@ static int run_serve_ncx(Engine& e, int tmax, bool prefix_cache, int max_ckpts, 
     // the reader thread is detached (it can sit in getline after QUIT), so the queue lives as long as the longer of the two
     const std::shared_ptr<Q> qp = std::make_shared<Q>();
     Q& q = *qp;
+    auto read_command = [&]() {
+        std::unique_lock<std::mutex> lk(q.mu);
+        q.cv.wait(lk, [&]() { return !q.cmds.empty() || q.eof; });
+        if (q.cmds.empty()) return std::string{};
+        auto line = std::move(q.cmds.front());
+        q.cmds.pop_front();
+        return line;
+    };
+#ifdef DPEAK_CUDA
+    std::vector<uint8_t> rows;
+    if (e.graft) {
+        if (!e.pack.is_gguf || H != 3072 || R != 3) { std::fprintf(stderr, "DPeak requires Nano GGUF\n"); return 2; }
+        // The eager tap prevents cross-block wide fusion and C2 graph replay.
+        // The host mirrors the prompt and the emitted T lines. No prefix reuse.
+        e.tap_cb = [&](int block, int T) {
+            if (block != 0) return;
+            std::printf("DPEAK %d %d\n", e.pos, T);
+            std::fflush(stdout);
+            auto line = read_command();
+            if (line == "OFF") return;
+            rows.resize(size_t(T) * dpeak::row_bytes);
+            auto fail = [] { std::fprintf(stderr, "DPeak: invalid row payload\n"); std::exit(5); };
+            if (line.size() != rows.size() * 2) fail();
+            auto hex = [&](char c) {
+                if (c >= '0' && c <= '9') return c - '0';
+                if (c < 'a' || c > 'f') fail();
+                return c - 'a' + 10;
+            };
+            for (size_t i = 0; i < rows.size(); ++i)
+                rows[i] = uint8_t(16 * hex(line[2*i]) + hex(line[2*i+1]));
+            try { e.graft->apply(e.d_streams, rows.data(), T, e.st, e.cb); }
+            catch (const std::exception& ex) { std::fprintf(stderr, "DPeak: %s\n", ex.what()); std::exit(5); }
+        };
+        std::printf("DPEAK-LAB 1\n");
+    }
+#endif
     std::thread rd([qp]() {
         Q& q = *qp;
         uint64_t nq = 0;
@@ -600,7 +636,7 @@ static int run_serve_ncx(Engine& e, int tmax, bool prefix_cache, int max_ckpts, 
         std::fprintf(stderr, "[ncx] serve: host-RAM conversation cache ON (%d MiB, %d slots, min %d tokens)\n",
                      conv_cache_mib, conv_cache_slots, conv_min_tokens);
     }
-    if ((!vis || vis->on_demand()) && e.pack.is_gguf && !(std::getenv("NCX_SERVE_WARM") && std::atoi(std::getenv("NCX_SERVE_WARM")) == 0)) e.c2_warm(tmax, g_serve_spec ? e.acfg.spec_max_t : 0);
+    if (!e.tap_cb && (!vis || vis->on_demand()) && e.pack.is_gguf && !(std::getenv("NCX_SERVE_WARM") && std::atoi(std::getenv("NCX_SERVE_WARM")) == 0)) e.c2_warm(tmax, g_serve_spec ? e.acfg.spec_max_t : 0);
     std::printf("INFO engine=ncx-serve-0 arch=nemochonk backend=cuda gpus=1 blocks=44 vocab=%d chunk=%d vram_experts=%d/%d expert_slots=%d experts=%d "
                 "expert_cache_mib=%d mtp=%d images=%d prefix_cache=%d conversation_cache_mib=%d conversation_cache_slots=%d\n",
                 VOCAB, tmax, e.tier.full ? (int)e.pack.experts.size() : e.tier.nslots, (int)e.pack.experts.size(), e.tier.full ? (int)e.pack.experts.size() : e.tier.nslots,
@@ -727,14 +763,8 @@ static int run_serve_ncx(Engine& e, int tmax, bool prefix_cache, int max_ckpts, 
 
     uint64_t gen_seq = 0;
     for (;;) {
-        std::string line;
-        {
-            std::unique_lock<std::mutex> lk(q.mu);
-            q.cv.wait(lk, [&]() { return !q.cmds.empty() || q.eof; });
-            if (q.cmds.empty()) break;
-            line = q.cmds.front();
-            q.cmds.pop_front();
-        }
+        auto line = read_command();
+        if (line.empty()) break;
         if (line == "QUIT" || line == "EXIT") break;
         if (line.rfind("GEN ", 0) != 0) continue;
         const uint64_t gen_no = ++gen_seq;
@@ -1223,6 +1253,9 @@ static int run_serve_ncx(Engine& e, int tmax, bool prefix_cache, int max_ckpts, 
             next = pick();
         }
         const double tg_ms = (now_s() - tg0) * 1000.0;
+#ifdef DPEAK_CUDA
+        if (e.graft) std::printf("GATES %u\n", e.graft->active());
+#endif
         if (std::strcmp(finish, "nonfinite") == 0) {  // the layer states hold the NaN: nothing of this conversation is kept, the server sends the prompt again and it is read from its start
             std::fprintf(stderr, "[ncx] serve: non-finite logits at position %d, after %d tokens of the reply: state and checkpoints dropped\n", e.pos, gen_cnt);
             e.reset();

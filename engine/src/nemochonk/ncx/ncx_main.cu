@@ -30,6 +30,10 @@
 #include "ncx_elastic_hip.hpp"
 #include "ncx_peer.hpp"
 #include "ncx_vision.hpp"
+#if !defined(STRATA_USE_HIP) && CUDART_VERSION >= 12000
+#include "dpeak_graft.cuh"
+#define DPEAK_CUDA
+#endif
 #include "nc_pdl.cuh"
 
 #ifndef NCX_VERSION
@@ -677,6 +681,9 @@ static bool want_elastic_kv_budget(double budget_gib, int ctx) {
 struct Engine;
 static Engine* g_prof_engine = nullptr;
 struct Engine {
+#ifdef DPEAK_CUDA
+    std::unique_ptr<dpeak::Graft> graft;
+#endif
     ~Engine() {
         if (cpool) cpool.reset();
         if (pp_read_pool) pp_read_pool.reset();
@@ -4065,7 +4072,7 @@ int Engine::pp_begin(int n_tokens, int tmax, bool passes) {
     if (kv_elastic && pos + n_tokens <= max_ctx) {
         if (!ensure_kv_for(pos + n_tokens)) { std::fprintf(stderr, "elastic KV: out of memory growing to %d tokens\n", pos + n_tokens); std::exit(5); }
     }
-    if (std::getenv("NCX_PP_CHUNK") && pp_max <= 0) return tmax;
+    if (tap_cb || (std::getenv("NCX_PP_CHUNK") && pp_max <= 0)) return tmax;
     if (!std::getenv("NCX_PP_CHUNK") && (double)arch.vram_bytes < 7.5 * 1073741824.0) return tmax;
     if (tmax <= 8 || !pp_cls_ok("NCX_PP_CHUNK") || tier.full || peer || !taps_dir.empty() || sub_cb || tier.nhot_active < 8) return tmax;
     if (n_tokens <= tmax && pp_max <= tmax) return tmax;
@@ -6196,7 +6203,7 @@ int main(int argc, char** argv) {
     }
     int cpu_experts_arg = -1, prefix_cache_arg = 1, max_ckpts_arg = 12;
     int conv_cache_mib_arg = 0, conv_cache_slots_arg = 12, conv_cache_min_tokens_arg = 1024;
-    std::string predict_arg;
+    std::string predict_arg, dpeak_adapter;
     int spec_arg = -1;
     bool no_mtp_arg = false, no_look_arg = false, no_pred_arg = false;
     // strata-nemochonk compatible entry points: --version, --info FILE [--kv], --serve (flags in any order)
@@ -6242,6 +6249,12 @@ int main(int argc, char** argv) {
         std::string a = argv[i];
         auto nx = [&]() { return std::string(i + 1 < argc ? argv[++i] : ""); };
         if (a == "--model" || a == "--info") model = nx();
+#ifdef DPEAK_CUDA
+        else if (a == "--dpeak-lab") {
+            dpeak_adapter = nx();
+            if (dpeak_adapter.empty() || cmd != "serve") { std::fprintf(stderr, "DPeak needs --serve and an adapter path\n"); return 2; }
+        }
+#endif
         else if (a == "--kv") {
             NcKvType parsed = NcKvType::BF16;
             if (i + 1 < argc && parse_kv_type_str(argv[i + 1], parsed)) {
@@ -6379,6 +6392,19 @@ int main(int argc, char** argv) {
         std::fprintf(stderr, "image needs --vision, --image, --ids-file\n");
         return 1;
     }
+#ifdef DPEAK_CUDA
+    if (!dpeak_adapter.empty()) {
+        if (e.peer_dev >= 0 || !vision_pack.empty() || !dmtp_path.empty() || !taps.empty()) {
+            std::fprintf(stderr, "DPeak lab requires single-GPU text inference without a drafter or taps\n");
+            return 2;
+        }
+        prefix_cache_arg = spec_arg = 0;
+        e.use_graph = false;
+        e.graft = std::make_unique<dpeak::Graft>();
+        try { e.graft->load(dpeak_adapter, tmax); }
+        catch (const std::exception& ex) { std::fprintf(stderr, "DPeak adapter: %s\n", ex.what()); return 2; }
+    }
+#endif
     e.want_hist = (cmd == "serve" && spec_arg != 0) || cmd == "spec2" || !dmtp_path.empty();  // load_dmtp allocates history even with --spec 0
     NcxVision vision_enc;
     double vision_load_s = 0;
