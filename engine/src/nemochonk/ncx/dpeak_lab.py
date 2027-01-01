@@ -7,7 +7,9 @@ from pathlib import Path
 import subprocess
 import sys
 import time
-from functools import lru_cache
+from collections import OrderedDict
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import ExitStack
 
 # Use the exact recipient tokenizer and chat template shipped with the engine.
 terminal = Path(__file__).resolve().parents[4] / "terminal"
@@ -25,29 +27,48 @@ def verify(file, digest):
 
 
 class Table:
-    def __init__(self, file):
-        self.file = file
+    def __init__(self, files, pool):
+        self.files, self.pool = files, pool
+        self.cache = OrderedDict()
+        self.reads = self.hits = 0
+        file = files[0]
+        if any(not os.path.sameopenfile(file.fileno(), f.fileno()) for f in files[1:]):
+            raise ValueError("Donor changed while opening readers")
         # Exact pinned safetensors header, weight and scale regions.
         file.seek(0)
         if hashlib.sha256(file.read(664)).hexdigest() != "9055d06658af74f431f6675f6880f187b24a3f648b3f70ae949edc328b7702fc":
             raise ValueError("Unexpected donor layout")
-        self.read = lru_cache(maxsize=131072)(self._read)
 
-    def _read(self, row, size):
-        offset = 664 if size == 256 else 664 + 98305579008
-        self.file.seek(offset + row * size)
-        data = self.file.read(size)
-        if len(data) != size:
-            raise IOError(f"Short donor read at row {row}")
-        return data
+    @staticmethod
+    def _read(file, ids):
+        # One independent file position per batch. Read each region in order.
+        def get(row, size, offset):
+            file.seek(664 + offset + row * size)
+            data = file.read(size)
+            if len(data) != size:
+                raise IOError(f"Short donor read at row {row}")
+            return data
+
+        weights = [get(i, 256, 0) for i in ids]
+        return [(i, w + get(i, 8, 98305579008)) for i, w in zip(ids, weights)]
 
     def gather(self, lookups):
-        # Order each region's reads by offset, then restore token/head order.
         ids = sorted({i for heads in lookups if heads for i in heads})
-        weights = {i: self.read(i, 256) for i in ids}
-        rows = {i: weights[i] + self.read(i, 8) for i in ids}
-        return b"".join(b"".join(rows[i] for i in heads) if heads else bytes(6336)
+        missing = [i for i in ids if i not in self.cache]
+        self.hits += 2 * (len(ids) - len(missing))
+        self.reads += 2 * len(missing)
+        n = min(len(self.files), len(missing))
+        if n:
+            groups = (missing[k::n] for k in range(n))
+            for rows in self.pool.map(self._read, self.files[:n], groups):
+                self.cache.update(rows)
+        for i in ids:
+            self.cache.move_to_end(i)
+        data = b"".join(b"".join(self.cache[i] for i in heads) if heads else bytes(6336)
                         for heads in lookups)
+        while len(self.cache) > 65536:
+            self.cache.popitem(last=False)
+        return data
 
 
 def send(proc, data):
@@ -66,7 +87,8 @@ def generate(proc, codec, bridge, table, request, previous):
         bridge.reset()
     ids = codec.encode(codec.render(request["messages"], request.get("tools"), reasoning_effort="low"))
     prompt = len(ids)
-    before = table.read.cache_info() if table else None
+    if table:
+        hits, reads = table.hits, table.reads
     start = time.monotonic()
     send(proc, f"GEN {count} temperature=0 seed=1 {','.join(map(str, ids))}".encode())
     pos = valid = 0
@@ -94,10 +116,9 @@ def generate(proc, codec, bridge, table, request, previous):
                     or int(args[0]) != len(ids) - prompt or int(args[1]) != prompt
                     or args[4] not in (b"stop", b"length")):
                 raise RuntimeError(f"Incomplete generation: {line!r}")
-            cache = table.read.cache_info() if table else None
             return dict(mode=mode, tokens=len(ids) - prompt, prompt=prompt, valid=valid, gates=active,
-                        cache_hits=cache.hits - before.hits if cache else 0,
-                        reads=cache.misses - before.misses if cache else 0,
+                        cache_hits=table.hits - hits if table else 0,
+                        reads=table.reads - reads if table else 0,
                         prefill_ms=float(args[2]), decode_ms=float(args[3]),
                         elapsed_s=round(time.monotonic() - start, 4), finish=args[4].decode(),
                         text=codec.decode(ids[prompt:]))
@@ -155,8 +176,9 @@ if __name__ == "__main__":
         parser.add_argument("--" + name, type=Path, required=name != "donor")
     args = parser.parse_args()
     if args.donor:
-        with args.donor.open("rb", buffering=0) as f:
-            verify(f, DONOR)
-            run(args, Table(f))
+        with ExitStack() as stack, ThreadPoolExecutor(max_workers=8) as pool:
+            files = [stack.enter_context(args.donor.open("rb", buffering=0)) for _ in range(8)]
+            verify(files[0], DONOR)
+            run(args, Table(files, pool))
     else:
         run(args, None)
