@@ -1,3 +1,24 @@
+# DPeak
+
+Digital Peak AI is testing whether external memory can improve answers from
+NemoChonk Nano on a single NVIDIA GPU. The experiment uses
+[nxtlvltech Native V3](https://huggingface.co/nxtlvltech/NemoChonk-Nano-95B-A7B-Engram-L1-Graft-V3)
+with DeepSeek V4.1 Flash Layer 1. It targets the IQ2_XXS model on Windows.
+
+**Research in progress.** The default runtime is unchanged. There is no
+DPeak binary release or measured quality gain yet. We will compare the
+same prompts with memory disabled, enabled and shuffled before optimizing
+the serving paths. Model and adapter weights are separate downloads.
+
+This MIT-licensed project builds on
+[Antchonk v0.3.1](https://github.com/Makdok/antchonk/tree/v0.3.1)
+and [Strata](https://github.com/Niko1221/Strata). See the
+[RTX source guide](rtx/README.md) for the base engine. The original
+Strata documentation follows. Its installers and benchmarks belong to
+the upstream project.
+
+---
+
 <p align="center">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="app/host/public/brand/strata-lockup-dark.svg">
