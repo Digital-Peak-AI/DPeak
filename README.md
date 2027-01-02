@@ -7,9 +7,12 @@ memory from DeepSeek V4.1 Flash Layer 1 improves answers on a single
 NVIDIA GPU. The lab compares the same prompts with memory off, enabled
 and shuffled using the IQ2_XXS model.
 
-**Status** — The [Native V3 lab](https://github.com/Digital-Peak-AI/DPeak/pull/2)
-is experimental. The [quality evaluation](https://github.com/Digital-Peak-AI/DPeak/issues/1)
-is pending. There is no DPeak binary release yet.
+**Status** — Native V3 missed the [release criteria](https://github.com/Digital-Peak-AI/DPeak/issues/1).
+In a [1,000-question comparison](https://github.com/Digital-Peak-AI/DPeak/pull/2)
+on an RTX 3070 Laptop GPU, Native V3 scored 894, memory off scored 893
+and shuffled memory scored 896. Native V3 corrected 12 answers and
+lost 11. The paired 95% interval for the gain was −0.8 to +1.0 percentage
+points. DPeak remains experimental with no binary release.
 
 DPeak builds on [Antchonk v0.3.1](.github/ANTCHONK.md) and
 [Strata](https://github.com/Niko1221/Strata). See the
