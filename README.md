@@ -20,6 +20,48 @@ DPeak builds on [Antchonk v0.3.1](.github/ANTCHONK.md) and
 Strata documentation follows. Its installers and benchmarks belong to
 the upstream project.
 
+## Native V3 lab
+
+Use one GPU, a working [RTX configuration](rtx/README.md) and local SSD
+storage. Stop other GPU workloads before testing. Build the `ncx` target
+from `engine/src/nemochonk` for your GPU. For an RTX 3070 with CUDA 13
+in a Visual Studio 2022 developer shell, use the following commands.
+
+```powershell
+cmake -G Ninja -S engine/src/nemochonk -B ../dpeak-build -DCMAKE_BUILD_TYPE=Release -DCMAKE_CUDA_ARCHITECTURES=86
+cmake --build ../dpeak-build --target ncx -j 2
+```
+
+Keep CUDA runtime and cuBLAS DLLs on PATH. Use Python 3.11 or newer
+with the RTX server dependencies and `tokenizers==0.23.1`. Put these
+separate downloads in one local folder outside the repository.
+
+* From [Native V3](https://huggingface.co/nxtlvltech/NemoChonk-Nano-95B-A7B-Engram-L1-Graft-V3/tree/7cbec9ba54ddc54c12af7ac3a37396f0bf348a85)
+  get `nemochonk95b_engram_l1_graft_v3.safetensors` and `make-engram-json.py`.
+* From [DeepSeek V4.1 Flash 1214](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1214/tree/8108c1f477ea07125394e8be834696f6f9b13cfe)
+  get `tokenizer.json` and only `model-00047-of-00048.safetensors` (94.56 GiB).
+
+Set `$assets` to that folder and `$config` to the RTX server's generated
+`data/run.json`. Run from the project root. The local runner checks the
+full shard SHA-256 at startup, then accepts one JSON object per line.
+
+```powershell
+$ncx = 'engine/src/nemochonk/ncx'
+$donor = Join-Path $assets 'model-00047-of-00048.safetensors'
+python "$assets/make-engram-json.py" --tables-dir $assets --table-file $donor --adapter "$assets/nemochonk95b_engram_l1_graft_v3.safetensors"
+python "$ncx/test_dpeak_bridge.py" "$assets/tokenizer.json"
+'off','native','shuffled' | ForEach-Object {
+    @{mode=$_; messages=@(@{role='user'; content='Give only the capital of France.'})} | ConvertTo-Json -Depth 4 -Compress
+} | python "$ncx/dpeak_lab.py" --engine ../dpeak-build/ncx.exe --config $config --assets $assets --donor $donor
+```
+
+All three modes use low reasoning effort and greedy text generation.
+The lab disables graphs, speculative decoding and prefix reuse to keep
+the comparison consistent. The [B-Line gate](https://github.com/nxtlvlyt/b-line/blob/fcab459eeabb49c6e078102423e19356812e90f2/src/engram_graft/graft_layer.cpp#L878-L886)
+uses `max(0, sigmoid(z) - 0.705)`. A valid lookup can have zero effect.
+Compare correct answers and regressions across modes. A nonzero gate
+count only shows that memory was applied. Keep raw outputs local.
+
 ---
 
 <details>
