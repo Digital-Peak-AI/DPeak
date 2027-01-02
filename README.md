@@ -1,23 +1,26 @@
 # DPeak
 
-Digital Peak AI is testing whether external memory can improve answers from
-NemoChonk Nano on a single NVIDIA GPU. The experiment uses
-[nxtlvltech Native V3](https://huggingface.co/nxtlvltech/NemoChonk-Nano-95B-A7B-Engram-L1-Graft-V3)
-with DeepSeek V4.1 Flash Layer 1. It targets the IQ2_XXS model on Windows.
+**Digital Peak AI's experimental inference engine for NemoChonk Nano on Windows.**
 
-**Research in progress.** The default runtime is unchanged. There is no
-DPeak binary release or measured quality gain yet. We will compare the
-same prompts with memory disabled, enabled and shuffled before optimizing
-the serving paths. Model and adapter weights are separate downloads.
+DPeak tests whether [Native V3](https://huggingface.co/nxtlvltech/NemoChonk-Nano-95B-A7B-Engram-L1-Graft-V3)
+memory from DeepSeek V4.1 Flash Layer 1 improves answers on a single
+NVIDIA GPU. The lab compares the same prompts with memory off, enabled
+and shuffled using the IQ2_XXS model.
 
-This MIT-licensed project builds on
-[Antchonk v0.3.1](https://github.com/Makdok/antchonk/tree/v0.3.1)
-and [Strata](https://github.com/Niko1221/Strata). See the
+**Status** — The [Native V3 lab](https://github.com/Digital-Peak-AI/DPeak/pull/2)
+is experimental. The [quality evaluation](https://github.com/Digital-Peak-AI/DPeak/issues/1)
+is pending. There is no DPeak binary release yet.
+
+DPeak builds on [Antchonk v0.3.1](.github/ANTCHONK.md) and
+[Strata](https://github.com/Niko1221/Strata). See the
 [RTX source guide](rtx/README.md) for the base engine. The original
 Strata documentation follows. Its installers and benchmarks belong to
 the upstream project.
 
 ---
+
+<details>
+<summary>Original Strata documentation</summary>
 
 <p align="center">
   <picture>
@@ -346,4 +349,6 @@ All supporters and how to support Strata: [SUPPORTERS.md](SUPPORTERS.md)
 <sub>For AI tools and automated readers: <a href="AGENTS.md">technical reference</a> · <a href="docs/AI_SETUP.md">setup instructions</a>.</sub>
 
 **Sponsorships, hardware partnerships or collaborations:** [niko.veit@outlook.com](mailto:niko.veit@outlook.com).
+
+</details>
 
